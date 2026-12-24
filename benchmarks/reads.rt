@@ -1,0 +1,24 @@
+//! Untimed companion for counting bytes in the same parser as rattleprobe.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod timing;
+mod aac;
+mod avc;
+mod probe;
+mod json;
+
+use std::fs::File;
+use boxes::Walker;
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(file) = File::open(path.as_str()) else { return 3 };
+    let Ok(mut walker) = Walker::new(file) else { return 3 };
+    let Ok(report) = probe::inspect(&mut walker) else { return 4 };
+    eprintln!("{}", walker.bytes_read());
+    print!("{}", json::render(&report, path.as_str(), true, true));
+    0
+}
