@@ -1,0 +1,77 @@
+//! Render only after all input has been inspected. No partial JSON on parser errors.
+use crate::probe::{Codec, Report, Stream};
+
+/// Keep non-ASCII scalar values in UTF-8. Escape all JSON control characters.
+pub fn quote(text: &str) -> String {
+    let mut out = String::new();
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                if (ch as u32) < 32 {
+                    out.push_str(&format!("\\u{:04x}", ch as u32));
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn stream(out: &mut String, index: usize, item: &Stream) {
+    out.push('{');
+    out.push_str(&format!("\"index\":{},\"id\":\"0x{:x}\"", index, item.id));
+    match item.codec {
+        Codec::Video(video) => {
+            out.push_str(",\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\"");
+            out.push_str(&format!(",\"profile\":\"{}\",\"level\":{},\"width\":{},\"height\":{}",
+                video.profile.name(), video.level, video.width, video.height));
+        }
+        Codec::Audio(audio) => {
+            out.push_str(",\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"codec_tag_string\":\"mp4a\"");
+            out.push_str(&format!(",\"profile\":\"LC\",\"sample_rate\":\"{}\",\"channels\":{}",
+                audio.sample_rate, audio.channels));
+        }
+    }
+    out.push_str(&format!(",\"time_base\":\"{}\"", item.timeline.time_base()));
+    if let Some(d) = item.timeline.duration {
+        out.push_str(&format!(",\"duration_ts\":{},\"duration\":\"{}\"", d.ticks, d.seconds()));
+    }
+    out.push('}');
+}
+
+pub fn render(report: &Report, path: &str, streams: bool, format: bool) -> String {
+    let mut out = String::new();
+    out.push('{');
+    if streams {
+        out.push_str("\"streams\":[");
+        for (index, item) in report.streams.iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            stream(&mut out, index, item);
+        }
+        out.push(']');
+    }
+    if format {
+        if streams {
+            out.push(',');
+        }
+        out.push_str("\"format\":{");
+        out.push_str(&format!("\"filename\":{},\"nb_streams\":{}", quote(path), report.streams.len()));
+        out.push_str(",\"format_name\":\"mov,mp4,m4a,3gp,3g2,mj2\"");
+        if let Some(d) = report.timeline.duration {
+            out.push_str(&format!(",\"duration\":\"{}\"", d.seconds()));
+        }
+        out.push('}');
+    }
+    out.push_str("}\n");
+    out
+}

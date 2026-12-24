@@ -1,0 +1,144 @@
+//! rattleprobe command line. The parser API is in probe.rt.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod timing;
+mod aac;
+mod avc;
+pub mod probe;
+mod json;
+
+use probe::Error;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
+const HELP: &str = "Usage: rattleprobe [-v error] [-show_format] [-show_streams] [-of json] [--] FILE\n\
+Inspect an ordinary local MP4 containing H.264 video or AAC-LC audio.\n\
+Select at least one of -show_format and -show_streams. Each option may appear once.\n\
+Use -- before a filename beginning with a dash. Use --help alone for this message.\n\
+Examples:\n  rattleprobe -show_streams movie.mp4\n  rattleprobe -v error -show_format -show_streams -of json -- -clip.mp4\n";
+
+#[derive(Drop)]
+struct Options {
+    format: bool,
+    streams: bool,
+    path: String,
+}
+
+/// None is the standalone help request. Stop option processing at the path.
+fn options() -> Result<Option<Options>, &'static str> {
+    let mut args = std::env::try_args().map_err(|_| "arguments must be UTF-8")?;
+    let _ = args.next();
+    let mut streams = false;
+    let mut format = false;
+    let mut verbosity = false;
+    let mut output = false;
+    let mut literal = false;
+    while let Some(arg) = args.next() {
+        let word = arg.as_str();
+        if literal || word == "-" || !word.starts_with('-') {
+            if !streams && !format {
+                return Err("select -show_format or -show_streams");
+            }
+            if word.is_empty() || args.next().is_some() {
+                return Err("expected exactly one path after the options");
+            }
+            return Ok(Some(Options { format, streams, path: arg }));
+        }
+        if word == "--help" {
+            if streams || format || verbosity || output || args.next().is_some() {
+                return Err("use --help alone");
+            }
+            return Ok(None);
+        } else if word == "--" {
+            literal = true;
+        } else if word == "-show_format" && !format {
+            format = true;
+        } else if word == "-show_streams" && !streams {
+            streams = true;
+        } else if word == "-v" && !verbosity {
+            let value = args.next().ok_or("expected -v error")?;
+            if value.as_str() != "error" {
+                return Err("expected -v error");
+            }
+            verbosity = true;
+        } else if word == "-of" && !output {
+            let value = args.next().ok_or("expected -of json")?;
+            if value.as_str() != "json" {
+                return Err("expected -of json");
+            }
+            output = true;
+        } else {
+            return Err("unknown or repeated option, see --help");
+        }
+    }
+    Err("missing input path")
+}
+
+fn is_url(path: &str) -> bool {
+    let Some((scheme, rest)) = path.split_once(':') else { return false };
+    if !rest.starts_with("//") && !scheme.eq_ignore_ascii_case("file") {
+        return false;
+    }
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else { return false };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for ch in chars {
+        if !(ch.is_ascii_alphanumeric() || ch == '+' || ch == '-' || ch == '.') {
+            return false;
+        }
+    }
+    true
+}
+
+#[unconfined]
+fn inspect(opts: &Options) -> Result<String, Error> {
+    let path = opts.path.as_str();
+    if path == "-" || is_url(path) {
+        return Err(Error::Unsupported("only local files are supported"));
+    }
+    // Linux O_NONBLOCK prevents a named pipe from waiting for a writer
+    // before probe::read can check the type of the opened descriptor.
+    let file = OpenOptions::new().read(true).custom_flags(0o4000).open(path)
+        .map_err(|_| Error::Io("cannot open input"))?;
+    let report = probe::read(file)?;
+    Ok(json::render(&report, path, opts.streams, opts.format))
+}
+
+#[unconfined]
+fn output(text: &str) -> u8 {
+    let mut stdout = io::stdout();
+    if stdout.write_all(text.as_bytes()).is_err() || stdout.flush().is_err() {
+        eprintln!("rattleprobe: io: cannot write output");
+        return 3;
+    }
+    0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let opts = match options() {
+        Ok(None) => return output(HELP),
+        Ok(Some(parsed)) => parsed,
+        Err(message) => {
+            eprintln!("rattleprobe: usage: {}", message);
+            return 2;
+        }
+    };
+    match inspect(&opts) {
+        Ok(text) => output(text.as_str()),
+        Err(error) => {
+            let (code, category, message) = match error {
+                Error::Io(reason) => (3, "io", reason),
+                Error::Malformed(reason) => (4, "malformed", reason),
+                Error::Unsupported(reason) => (5, "unsupported", reason),
+            };
+            eprintln!("rattleprobe: {}: {} {}", category, message, json::quote(opts.path.as_str()));
+            code
+        }
+    }
+}

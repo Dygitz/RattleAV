@@ -1,6 +1,9 @@
 # Run the Rattle proofs and tests
 
-From the repository root on **x86-64 Linux with AVX2**, run the same clean build as CI.
+Run these commands from the repository root on **x86-64 Linux with AVX2**.
+To prove and link only the CLI, run `bash scripts/build.sh`. To include
+the test programs and negative proof check, run the full suite below.
+Both commands install the resulting executable at `build/rattleprobe` on success.
 
 ```bash
 bash scripts/verify-smoke.sh
@@ -14,7 +17,7 @@ and supports sparse files larger than 5 GiB.
 Set `TMPDIR` to a larger directory if needed. The script uses two compiler threads.
 CI uses the standard Ubuntu 24.04 runner.
 
-The first command downloads about 429 MiB on **every** invocation. For offline
+Each build downloads about 429 MiB on **every** invocation. For offline
 reruns, save the [release archive](https://github.com/kixel-ai/rattle2/releases/download/stdlib-3237c149/stdlib.tar.zst)
 once, then run the command below. Both paths check the same hashes.
 
@@ -62,6 +65,11 @@ Each directory under `tests/` is a separate crate with `main.rt` and
 unit tests directly or passes the linked executable to the suite's `check.py`.
 The default checks require no FFmpeg installation or generated fixtures.
 
+Finally the script verifies and links [rattleprobe](../src/main.rt).
+[CLI tests](../tests/cli.py) invoke this executable with an empty `PATH`.
+They cover argument parsing, JSON escaping, unknown durations, exact
+selector output, non-seekable input and errors in later tracks.
+
 ## Using the box walker
 
 Open a stable, seekable file and pass it to `Walker::new`. Call `movie()` for
@@ -102,7 +110,7 @@ on pull requests with read-only repository access and no supplied secrets.
 ## Pinned dependencies and trust
 
 The compiler revision is [anthropics/rattle at 3237c1496bb7566637d2bacf51c67d8c984d4e56](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56).
-The [verification script](../scripts/verify-smoke.sh) pins the entire third-party
+The [shared build script](../scripts/toolchain.sh) pins the entire third-party
 [kixel-ai/rattle2 toolchain bundle](https://github.com/kixel-ai/rattle2/releases/tag/stdlib-3237c149)
 by SHA-256 before extraction and checks the compiler separately before execution.
 The bundle supplies the prebuilt compiler, checked logic, library interfaces,

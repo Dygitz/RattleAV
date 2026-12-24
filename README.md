@@ -1,32 +1,35 @@
 # RattleAV
 
-RattleAV is an experimental multimedia project in [Rattle](https://github.com/anthropics/rattle). Its first tool, **rattleprobe**, will inspect MP4 files and report track metadata as JSON. The longer-term goal is to support familiar FFmpeg workflows with machine-checked guarantees for specific operations.
+**rattleprobe** reads MP4 track metadata and prints JSON. The parser and CLI are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT. The reader seeks past media payloads, so it can find the movie header at either end of a file without decoding frames.
 
-**Status** — The library can walk MP4 boxes, read movie headers and enumerate tracks in file order. The command-line tool is still in development.
+## Build and run
 
-Run `bash scripts/verify-smoke.sh` on x86-64 Linux with AVX2 to check the proofs and run the tests. See the [build requirements](docs/toolchain.md), [movie reader](docs/movie.md) and [fixture guide](fixtures/README.md).
-
-## First release
-
-The first target is a local MP4 containing H.264 video, AAC audio, or both. A user should be able to inspect a file without decoding frames or loading the entire media payload.
-
-Planned interface for v0.1
+Use x86-64 Linux with AVX2. The [toolchain guide](docs/toolchain.md) lists dependencies, disk space and offline build instructions. The first build downloads a pinned compiler and standard library.
 
 ```sh
-rattleprobe -v error -show_format -show_streams -of json input.mp4
+bash scripts/build.sh
+build/rattleprobe --help
+build/rattleprobe -v error -show_format -show_streams -of json input.mp4
 ```
 
-The [compatibility contract](docs/rattleprobe-v0.1.md) defines the target ffprobe fields, options and error behavior. The [roadmap](ROADMAP.md) tracks the remaining work.
+Select either section alone with `-show_streams` or `-show_format`. Use `--` for a filename beginning with a dash. The executable runs without FFmpeg, ffprobe or Python.
 
-## What counts as verified?
+```sh
+build/rattleprobe -show_streams input.mp4
+build/rattleprobe -show_format -- -clip.mp4
+```
 
-A parser can stay in bounds and still return the wrong duration. Each release should distinguish properties checked by a proof, behavior compared against a reference, and assumptions about the compiler, operating system and input. A benchmark measures performance separately.
+The current [v0.1 subset](docs/rattleprobe-v0.1.md) covers unencrypted, non-fragmented local MP4 files containing [H.264](docs/avc.md) video or [AAC-LC](docs/aac.md) audio, including multiple tracks. Both selectors validate every track. Track IDs and stream order are preserved. Unknown durations are omitted. On an input error the command writes one diagnostic to stderr and returns a nonzero status.
 
-The byte reader and box walker already check bounds and cursor progress through Rattle contracts. For remuxing, the goal is to show that every supported track keeps its compressed samples in order with the same presentation times.
+## Verify the implementation
+
+Run `bash scripts/verify-smoke.sh` to build the CLI, check the proofs and run the synthetic tests. The [proof map](docs/proof-coverage.md) distinguishes proved properties such as byte bounds and exact rounding from behavior checked with examples. The [fixture guide](fixtures/README.md) explains how to generate small files for comparison with ffprobe.
+
+Library callers can use [`probe::read`](src/probe.rt) on an open file to obtain a typed report independently of [JSON formatting](src/json.rt). The report combines [track headers](docs/movie.md), [sample descriptions](docs/sample.md) and [presentation timing](docs/timing.md).
 
 ## Get involved
 
-Start with the [first milestone](https://github.com/Dygitz/RattleAV/milestone/1) or pick a [good first issue](https://github.com/Dygitz/RattleAV/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22). Share your approach on the issue before starting a large change. Examples of metadata discrepancies and small, reproducible test cases are especially useful.
+See the [roadmap](ROADMAP.md) and [first milestone](https://github.com/Dygitz/RattleAV/milestone/1). Reports of metadata discrepancies are most useful with a small reproducible input, the exact command and the expected fields.
 
 ## License
 
