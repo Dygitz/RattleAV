@@ -1,0 +1,43 @@
+//! Exercise timing through the same movie reader used by the library.
+mod reader;
+mod boxes;
+mod movie;
+mod timing;
+
+use boxes::Walker;
+use std::fs::File;
+use timing::{Error, Timeline, rescale};
+
+#[unconfined]
+fn show(timeline: Timeline) {
+    match timeline.duration {
+        Some(d) => println!("{} {} {}", timeline.time_base(), d.ticks, d.seconds()),
+        None => println!("{} - -", timeline.time_base()),
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    assert!(matches!(rescale(1, 2, 1), Ok(1)));
+    assert!(matches!(rescale(1, 3, 1), Ok(0)));
+    assert!(matches!(rescale(2, 3, 1), Ok(1)));
+    assert!(matches!(rescale(1, 0, 1), Err(Error::ZeroScale)));
+    assert!(matches!(rescale(1, 1, 0), Err(Error::ZeroScale)));
+    assert!(matches!(rescale(u64::MAX, u32::MAX, u32::MAX), Ok(u64::MAX)));
+    assert!(matches!(rescale(u64::MAX, 1, 2), Err(Error::Overflow)));
+
+    let path = std::env::args().nth(1).unwrap();
+    let mut walker = Walker::new(File::open(path).unwrap()).unwrap();
+    let movie = movie::read(&mut walker).unwrap();
+    show(timing::movie(&movie).unwrap());
+    for track in &movie.tracks {
+        match timing::stream(&mut walker, movie.timescale, track) {
+            Ok(timeline) => show(timeline),
+            Err(error) => {
+                println!("{:?}", error);
+                return 1;
+            }
+        }
+    }
+    0
+}
