@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   smoke:
-    name: Prove the MP4 box prefix size
+    name: Verify Rattle programs and run tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
