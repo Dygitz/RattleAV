@@ -1,0 +1,185 @@
+//! Copy every supported MP4 track into a new file without decoding.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod timing;
+mod aac;
+mod avc;
+mod probe;
+mod index;
+mod packets;
+mod writer;
+
+ghost { from Rattle.std.specs.System.Linux use ends_at_first_zero };
+
+use boxes::Walker;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::os::unix::fs::OpenOptionsExt;
+
+const HELP: &str = "Usage: rattleav -i INPUT -c copy OUTPUT\n\
+Copy all supported H.264 and AAC-LC tracks between local MP4 files.\n\
+OUTPUT must be a new file. Use ./ before a filename starting with a dash.\n\
+Example: rattleav -i input.mp4 -c copy output.mp4\n";
+
+// Linux x86-64. O_TMPFILE includes O_DIRECTORY and must omit O_EXCL to allow linking.
+const O_TMPFILE: i32 = 0o20200000;
+const O_NONBLOCK: i32 = 0o4000;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const AT_EMPTY_PATH: u32 = 0x1000;
+const AT_SYMLINK_FOLLOW: u32 = 0x400;
+const EEXIST: isize = -17;
+
+#[derive(Drop)]
+enum Error {
+    Usage(&'static str),
+    Io(&'static str),
+    Unsupported(&'static str),
+    Writer(writer::Error),
+}
+
+#[derive(Drop)]
+struct Arguments {
+    input: String,
+    output: String,
+}
+
+fn local(path: &str) -> Result<(), Error> {
+    if path == "-" || path.contains("://") || path.starts_with("file:") {
+        return Err(Error::Unsupported("only local file paths are supported"));
+    }
+    if path.is_empty() || path.starts_with('-') {
+        return Err(Error::Usage("expected a file path, use ./ before a leading dash"));
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn options() -> Result<Option<Arguments>, Error> {
+    let mut args = std::env::try_args().map_err(|_| Error::Usage("arguments must be UTF-8"))?;
+    let _ = args.next();
+    let first = args.next().ok_or(Error::Usage("see --help"))?;
+    if first == "--help" && args.next().is_none() {
+        return Ok(None);
+    }
+    if first != "-i" {
+        return Err(Error::Usage("expected -i INPUT -c copy OUTPUT"));
+    }
+    let input = args.next().ok_or(Error::Usage("missing input"))?;
+    let flag = args.next().ok_or(Error::Usage("missing -c copy"))?;
+    let codec = args.next().ok_or(Error::Usage("missing copy"))?;
+    if flag != "-c" || codec != "copy" {
+        return Err(Error::Usage("only -c copy is supported"));
+    }
+    let output = args.next().ok_or(Error::Usage("missing output"))?;
+    if args.next().is_some() {
+        return Err(Error::Usage("expected one output and no extra arguments"));
+    }
+    local(input.as_str())?;
+    local(output.as_str())?;
+    Ok(Some(Arguments { input, output }))
+}
+
+/// Establish the precondition for passing a byte slice to the Linux ABI.
+/// Callers cap the full path at PATH_MAX, including the terminator.
+#[never_panics]
+fn terminated(bytes: &[u8]) -> bool
+    ensures { result ≡ true → ends_at_first_zero bytes.now ≡ true }
+{
+    if bytes.len() == 0 { return false; }
+    if bytes[0] == 0 { return bytes.len() == 1; }
+    terminated(&bytes[1..])
+}
+
+#[unconfined]
+fn publish(file: &File, path: &str) -> Result<(), Error> {
+    let fd = file.as_raw_fd().cast_unsigned();
+    if linux::fsync(fd) != 0 {
+        return Err(Error::Io("cannot sync output"));
+    }
+    let mut name = path.as_bytes().to_vec();
+    name.push(0);
+    let dest = name.as_slice();
+    if dest.len() > 4096 || !terminated(dest) {
+        return Err(Error::Io("invalid output path"));
+    }
+    // linkat never replaces an existing entry, even if created after preflight.
+    let status = linux::linkat(fd, &[0], AT_FDCWD, dest, AT_EMPTY_PATH);
+    if status == 0 { return Ok(()); }
+    if status == EEXIST { return Err(Error::Io("output already exists")); }
+
+    // Older kernels require privilege for AT_EMPTY_PATH. Follow only our
+    // own descriptor through procfs. The destination remains exclusive.
+    let alias = format!("/proc/self/fd/{}\0", fd);
+    let src = alias.as_bytes();
+    if src.len() > 4096 || !terminated(src) {
+        return Err(Error::Io("invalid descriptor path"));
+    }
+    let status = linux::linkat(AT_FDCWD, src, AT_FDCWD, dest, AT_SYMLINK_FOLLOW);
+    if status == 0 { return Ok(()); }
+    if status == EEXIST { return Err(Error::Io("output already exists")); }
+    Err(Error::Io("cannot publish output with linkat"))
+}
+
+#[unconfined]
+fn run(input: &str, output: &str) -> Result<(), Error> {
+    // Do not wait for a writer when opening a named pipe.
+    let file = OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(input)
+        .map_err(|_| Error::Io("cannot open input"))?;
+    if !file.metadata().map_err(|_| Error::Io("cannot inspect input"))?.is_file() {
+        return Err(Error::Unsupported("expected a regular input file"));
+    }
+    if fs::symlink_metadata(output).is_ok() {
+        return Err(Error::Io("output already exists"));
+    }
+    let mut walker = Walker::new(file).map_err(|_| Error::Io("cannot determine input size"))?;
+    let plan = writer::plan(&mut walker, false).map_err(Error::Writer)?;
+    let parent = match output.rsplit_once('/') {
+        None => ".",
+        Some(("", _)) => "/",
+        Some((dir, _)) => dir,
+    };
+    // No temporary name exists. Linux reclaims the anonymous inode if
+    // writing fails or the process is interrupted before publication.
+    let mut staged = OpenOptions::new().write(true).custom_flags(O_TMPFILE).open(parent)
+        .map_err(|_| Error::Io("cannot create anonymous output, check directory and O_TMPFILE support"))?;
+    writer::write(&mut walker, &plan, &mut staged).map_err(Error::Writer)?;
+    publish(&staged, output)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let error = match options() {
+        Ok(None) => {
+            if io::stdout().write_all(HELP.as_bytes()).is_ok() { return 0; }
+            Error::Io("cannot print help")
+        }
+        Ok(Some(args)) => match run(args.input.as_str(), args.output.as_str()) {
+            Ok(()) => return 0,
+            Err(e) => e,
+        },
+        Err(e) => e,
+    };
+    use writer::Error as W;
+    let (code, kind, note) = match error {
+        Error::Usage(s) => (2, "usage", s),
+        Error::Io(s) => (3, "io", s),
+        Error::Unsupported(s) => (5, "unsupported", s),
+        Error::Writer(W::Io) => (3, "io", "cannot read input or write output"),
+        Error::Writer(W::Malformed) => (4, "malformed", "invalid MP4 structure"),
+        Error::Writer(W::Unsupported) => (5, "unsupported", "cannot copy this MP4 layout"),
+        Error::Writer(W::MalformedTrack(n)) => {
+            eprintln!("rattleav: malformed: track {} is invalid, copy cancelled", n);
+            return 4;
+        }
+        Error::Writer(W::UnsupportedTrack(n)) => {
+            eprintln!("rattleav: unsupported: track {} cannot be copied, copy cancelled", n);
+            return 5;
+        }
+    };
+    eprintln!("rattleav: {}: {}", kind, note);
+    code
+}
