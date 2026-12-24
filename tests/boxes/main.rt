@@ -1,0 +1,40 @@
+//! Test driver. Descend through track containers to exercise nested limits.
+mod reader;
+mod boxes;
+
+use boxes::{Error, Span, Walker};
+use std::fs::File;
+
+#[unconfined]
+fn inspect(walker: &mut Walker, parent: Span) -> Result<(), Error> {
+    let mut at = parent.start;
+    while at < parent.end {
+        let header = walker.next(parent, at)?;
+        if header.kind == 0x7472616b { // trak
+            inspect(walker, header.body)?;
+        }
+        at = header.body.end;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn run() -> Result<(), Error> {
+    let path = std::env::args().nth(1).ok_or(Error::Io)?;
+    let mut walker = Walker::new(File::open(path).map_err(|_| Error::Io)?)?;
+    let movie = walker.movie()?;
+    inspect(&mut walker, movie)?;
+    println!("{} {} {}", movie.start, movie.end, walker.bytes_read());
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            println!("{:?}", error);
+            1
+        }
+    }
+}

@@ -6,10 +6,11 @@ From the repository root on **x86-64 Linux with AVX2**, run the same clean build
 bash scripts/verify-smoke.sh
 ```
 
-Use Bash, GNU coreutils, grep, sed, curl with CA certificates, GNU tar and zstd.
+Use Bash, GNU coreutils, grep, sed, curl with CA certificates, GNU tar, zstd and Python 3.
 On Ubuntu 24.04, install any missing tools with
-`sudo apt-get install bash coreutils grep sed curl ca-certificates tar zstd`.
-Allow at least 4 GiB of temporary disk space on a filesystem that permits execution.
+`sudo apt-get install bash coreutils grep sed curl ca-certificates tar zstd python3`.
+Allow at least 4 GiB of temporary disk space on a filesystem that permits execution
+and supports sparse files larger than 5 GiB.
 Set `TMPDIR` to a larger directory if needed. The script uses two compiler threads.
 CI uses the standard Ubuntu 24.04 runner.
 
@@ -43,6 +44,41 @@ The script then proves and builds the [reader tests](../tests/reader/main.rt)
 with the same checks, using the [byte reader](../src/reader.rt) directly.
 It runs the resulting test executable and requires a successful exit.
 Keep symlinks intact when checking out the repository on Linux.
+
+Finally the script verifies the [box walker](../src/boxes.rt) and runs its
+[test executable](../tests/boxes/main.rt) on [synthetic files](../tests/boxes/check.py).
+One case seeks past a sparse 5 GiB media payload and expects exactly 32 bytes
+from completed reads (16 for `mdat`, 8 for `moov`, 8 for `trak`). Python creates
+the sparse file in the temporary directory and removes it after the run.
+
+## Using the box walker
+
+Open a stable, seekable file and pass it to `Walker::new`. Call `movie()` for
+the single movie payload or `root()` for the whole file. Starting at
+`parent.start`, call `next(parent, at)` while `at < parent.end`. Set `at`
+to the returned `header.body.end` even for unknown boxes. Descend into known
+containers by repeating the walk on `header.body`. Offsets are absolute
+`u64` values. The byte reader uses local indices in an eight-byte buffer.
+
+A size of zero consumes the rest of the file at top level only. Depth starts
+at zero for the file and is limited to 16 for boxes. The walker validates
+the immediate header and range. Callers decide which bodies to interpret.
+
+The `next` postconditions prove that each accepted child lies inside the given
+parent, ends strictly after the supplied cursor and increases depth by one.
+The read counter increases by at most 16 per call. Tests check actual reported
+counts and movie placement. The proof does not establish filesystem behavior,
+wire-format conformance or which tracks a movie contains.
+
+When testing memory limits, account for the
+[256 MiB of virtual address space reserved for generic tables](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/REFERENCE.md#L446).
+This reservation differs from resident memory. A total address-space limit
+of 256 MiB or less can cause even the smoke executable to fail at startup
+with `SIGSEGV`. In a separate manual check, the walker under a 512 MiB limit
+(`ulimit -v 524288` in Bash) read 32 header bytes for a sparse 16 GiB `mdat`
+followed by a size-zero `moov` containing an empty `free` box.
+
+## Failure checks
 
 To test the failure paths yourself in a disposable checkout, replace
 `result ≡ 8` with `result ≡ 9` in `smoke/main.rt` and rerun the clean build.
