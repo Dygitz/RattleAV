@@ -1,0 +1,26 @@
+//! Print one original tag and configuration interval per track, in file order.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+
+use boxes::Walker;
+use std::fs::File;
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(file) = File::open(path) else { return 3 };
+    let Ok(mut walker) = Walker::new(file) else { return 3 };
+    let Ok(movie) = movie::read(&mut walker) else { return 4 };
+    for track in &movie.tracks {
+        match sample::read(&mut walker, track) {
+            Ok(d) => println!("{} {} {}", d.tag, d.config.start, d.config.end),
+            Err(error) => {
+                println!("{:?}", error);
+                return 1;
+            }
+        }
+    }
+    0
+}
