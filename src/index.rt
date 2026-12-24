@@ -1,0 +1,346 @@
+//! Compressed sample byte ranges for one ordinary, self-contained MP4 track.
+ghost { from native.List use get_elem? as item_at };
+use crate::boxes::{self, Span, Walker};
+use crate::movie::Track;
+use crate::sample;
+use crate::reader::read_u32;
+
+const MDAT: u32 = 0x6d646174;
+const MINF: u32 = 0x6d696e66;
+const STBL: u32 = 0x7374626c;
+const STSC: u32 = 0x73747363;
+const STSZ: u32 = 0x7374737a;
+const STZ2: u32 = 0x73747a32;
+const STCO: u32 = 0x7374636f;
+const CO64: u32 = 0x636f3634;
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Io,
+    Malformed,
+    Unsupported,
+    CountMismatch,
+    OutsideMedia,
+    Overflow,
+}
+
+#[total]
+fn error(e: boxes::Error) -> Error {
+    match e {
+        boxes::Error::Io => Error::Io,
+        _ => Error::Malformed,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Media {
+    kind: u32,
+    body: Span,
+}
+
+#[derive(Clone, Copy)]
+pub struct Sample {
+    pub offset: u64,
+    pub size: u32,
+    owner: Media,
+}
+
+#[derive(Clone, Copy)]
+struct Table {
+    body: Span,
+    count: u32,
+}
+
+/// Indexes are zero-based internally. A run covers [first, end).
+#[derive(Clone, Copy)]
+struct Run {
+    first: u32,
+    end: u32,
+    per: u32,
+}
+
+/// Cursor points to the next row, chunk and byte. If left > 0 we are
+/// still inside a chunk and must use the same enclosing mdat.
+#[derive(Clone, Copy)]
+struct Cursor {
+    row: u32,
+    chunk: u32,
+    run_end: u32,
+    per: u32,
+    left: u32,
+    offset: u64,
+    slot: usize,
+}
+
+#[derive(Drop)]
+pub struct Index {
+    stbl: Span,
+    map: Table,
+    chunks: Table,
+    wide: bool,
+    sizes: Table,
+    fixed: u32,
+    media: Vec<Media>,
+    file_end: u64,
+    cursor: Cursor,
+    position: u32,
+}
+
+#[unconfined]
+#[never_panics]
+fn required(walker: &mut Walker, parent: Span, kind: u32) -> Result<Span, Error> {
+    walker.child(parent, kind).map_err(error)?.ok_or(Error::Malformed)
+}
+
+#[unconfined]
+#[never_panics]
+fn word(walker: &mut Walker, body: Span, at: u64) -> Result<u32, Error> {
+    let mut data = [0u8; 4];
+    walker.read_at(body, at, &mut data).map_err(error)?;
+    Ok(u32::from_be_bytes(data))
+}
+
+/// stsz stores a default size before the count. A nonzero default
+/// means that the table has no individual rows.
+#[unconfined]
+#[never_panics]
+fn table(walker: &mut Walker, body: Span, sizes: bool, width: u64) -> Result<(Table, u32), Error>
+    requires { width ≤ 12 }
+{
+    let mut data = [0u8; 12];
+    let prefix = if sizes { 12 } else { 8 };
+    walker.read_at(body, 0, &mut data[..prefix]).map_err(error)?;
+    let (flags, _) = read_u32(&data, 0).map_err(|_| Error::Malformed)?;
+    if flags != 0 {
+        return Err(Error::Unsupported);
+    }
+    let fixed = if sizes { read_u32(&data, 4).map_err(|_| Error::Malformed)?.0 } else { 0 };
+    let count = read_u32(&data, prefix - 4).map_err(|_| Error::Malformed)?.0;
+    let bytes = if fixed == 0 { width * count as u64 } else { 0 };
+    if body.start > body.end || body.end - body.start != prefix as u64 + bytes {
+        return Err(Error::Malformed);
+    }
+    Ok((Table { body, count }, fixed))
+}
+
+#[unconfined]
+#[never_panics]
+fn run(walker: &mut Walker, map: Table, row: u32, chunks: u32) -> Result<Run, Error>
+    ensures {
+        (r : _) → result ≡ Ok r →
+        (r.first < r.end) × (r.end ≤ chunks) × (0 < r.per)
+        × (row ≡ 0 → r.first ≡ 0)
+    }
+{
+    if row >= map.count {
+        return Err(Error::CountMismatch);
+    }
+    let at = 8 + 12 * row as u64;
+    let mut data = [0u8; 12];
+    walker.read_at(map.body, at, &mut data).map_err(error)?;
+    let first = read_u32(&data, 0).map_err(|_| Error::Malformed)?.0;
+    let per = read_u32(&data, 4).map_err(|_| Error::Malformed)?.0;
+    let description = read_u32(&data, 8).map_err(|_| Error::Malformed)?.0;
+    if first == 0 || (row == 0 && first != 1) || per == 0 || description == 0 {
+        return Err(Error::Malformed);
+    }
+    if description != 1 {
+        return Err(Error::Unsupported);
+    }
+    let end = if row + 1 == map.count {
+        chunks
+    } else {
+        let next = word(walker, map.body, at + 12)?;
+        if next <= first || next > chunks {
+            return Err(Error::Malformed);
+        }
+        next - 1
+    };
+    if first > end {
+        return Err(Error::Malformed);
+    }
+    Ok(Run { first: first - 1, end, per })
+}
+
+/// Check the expansion without visiting the samples or allocating a list.
+#[unconfined]
+#[never_panics]
+fn check_count(walker: &mut Walker, map: Table, chunks: u32, samples: u32) -> Result<(), Error> {
+    if (map.count == 0) != (chunks == 0) {
+        return Err(Error::CountMismatch);
+    }
+    let mut left = samples as u64;
+    let mut row = 0;
+    while row < map.count {
+        let r = run(walker, map, row, chunks)?;
+        let count = (r.end - r.first) as u64 * r.per as u64;
+        if count > left {
+            return Err(Error::CountMismatch);
+        }
+        left -= count;
+        row += 1;
+    }
+    if left != 0 {
+        return Err(Error::CountMismatch);
+    }
+    Ok(())
+}
+
+/// A linear walk over top-level headers yields disjoint, sorted payloads.
+#[unconfined]
+#[never_panics]
+fn media(walker: &mut Walker, root: Span) -> Result<Vec<Media>, Error> {
+    let mut bodies = Vec::new();
+    let mut at = root.start;
+    while at < root.end {
+        let header = walker.next(root, at).map_err(error)?;
+        if header.kind == MDAT {
+            bodies.push(Media { kind: header.kind, body: header.body });
+        }
+        at = header.body.end;
+    }
+    Ok(bodies)
+}
+
+/// Build an index using the same walker as movie::read. Only sample sizes
+/// and offsets are lazy. Consume to exhaustion before trusting a whole track.
+#[unconfined]
+#[never_panics]
+pub fn read(walker: &mut Walker, track: &Track) -> Result<Index, Error>
+    ensures { (i : _) → result ≡ Ok i → i.position ≡ 0 }
+{
+    sample::read(walker, track).map_err(|e| match e {
+        sample::Error::Io => Error::Io,
+        sample::Error::Malformed => Error::Malformed,
+        sample::Error::Unsupported => Error::Unsupported,
+    })?;
+    let minf = required(walker, track.mdia, MINF)?;
+    let stbl = required(walker, minf, STBL)?;
+    if walker.child(stbl, STZ2).map_err(error)?.is_some() {
+        return Err(Error::Unsupported);
+    }
+    let short = walker.child(stbl, STCO).map_err(error)?;
+    let long = walker.child(stbl, CO64).map_err(error)?;
+    let (body, wide) = match (short, long) {
+        (Some(s), None) => (s, false),
+        (None, Some(s)) => (s, true),
+        _ => return Err(Error::Malformed),
+    };
+    let (chunks, _) = table(walker, body, false, if wide { 8 } else { 4 })?;
+    let stsz = required(walker, stbl, STSZ)?;
+    let (sizes, fixed) = table(walker, stsz, true, 4)?;
+    let stsc = required(walker, stbl, STSC)?;
+    let (map, _) = table(walker, stsc, false, 12)?;
+    check_count(walker, map, chunks.count, sizes.count)?;
+    let root = walker.root();
+    let media = media(walker, root)?;
+    let cursor = Cursor { row: 0, chunk: 0, run_end: 0, per: 0, left: 0, offset: 0, slot: 0 };
+    Ok(Index { stbl, map, chunks, wide, sizes, fixed, media, file_end: root.end, cursor, position: 0 })
+}
+
+impl Index {
+    #[total]
+    pub fn count(&self) -> u32
+        ensures { result ≡ self.now.sizes.count }
+    {
+        self.sizes.count
+    }
+
+    #[total]
+    pub fn stbl(&self) -> Span
+        ensures { result ≡ self.now.stbl }
+    {
+        self.stbl
+    }
+
+    #[unconfined]
+    #[never_panics]
+    fn start_chunk(&self, walker: &mut Walker, mut c: Cursor) -> Result<Cursor, Error> {
+        if c.chunk >= self.chunks.count {
+            return Err(Error::CountMismatch);
+        }
+        if c.chunk == c.run_end {
+            let r = run(walker, self.map, c.row, self.chunks.count)?;
+            if r.first != c.chunk || c.row == u32::MAX {
+                return Err(Error::CountMismatch);
+            }
+            c.row += 1;
+            c.run_end = r.end;
+            c.per = r.per;
+        }
+        let at = c.chunk as u64;
+        let offset = if self.wide {
+            let mut bytes = [0u8; 8];
+            walker.read_at(self.chunks.body, 8 + 8 * at, &mut bytes).map_err(error)?;
+            u64::from_be_bytes(bytes)
+        } else {
+            word(walker, self.chunks.body, 8 + 4 * at)? as u64
+        };
+        if offset > i64::MAX as u64 {
+            return Err(Error::Overflow);
+        }
+        // The first mdat ending after this offset is the only candidate.
+        // next also checks the lower bound, gap, size and file bounds.
+        c.slot = self.media.partition_point(|m| m.body.end <= offset);
+        if c.slot == self.media.len() {
+            return Err(Error::OutsideMedia);
+        }
+        c.offset = offset;
+        c.left = c.per;
+        c.chunk += 1;
+        Ok(c)
+    }
+
+    /// Yield a sample and advance atomically. The range must fit the same
+    /// top-level mdat payload as the first byte of the current chunk.
+    #[unconfined]
+    #[never_panics]
+    pub fn next(&mut self, walker: &mut Walker) -> Result<Option<Sample>, Error>
+        ensures { self.new.media ≡ self.old.media }
+        ensures { self.new.sizes ≡ self.old.sizes }
+        ensures { result ≡ Ok None → self.old.position ≡ self.old.sizes.count }
+        ensures {
+            (s : _) → result ≡ Ok (Some s) →
+            (item_at self.old.media self.new.cursor.slot ≡ Some s.owner)
+            × (s.owner.kind ≡ types.index-MDAT) × (s.owner.body.depth ≡ 1)
+            × (s.owner.body.start ≤ s.offset) × (0 < s.size)
+            × (s.offset + s.size ≤ s.owner.body.end) × (s.owner.body.end ≤ self.old.file_end)
+            × (self.new.cursor.offset ≡ s.offset + s.size)
+            × (self.new.position ≡ self.old.position + 1)
+            × (self.new.position ≤ self.old.sizes.count)
+        }
+    {
+        if self.position == self.sizes.count {
+            return Ok(None);
+        }
+        if self.position > self.sizes.count {
+            return Err(Error::CountMismatch);
+        }
+        let mut c = self.cursor;
+        if c.left == 0 {
+            c = self.start_chunk(walker, c)?;
+        }
+        if c.left == 0 || c.slot >= self.media.len() {
+            return Err(Error::CountMismatch);
+        }
+        let size = if self.fixed == 0 {
+            word(walker, self.sizes.body, 12 + 4 * self.position as u64)?
+        } else {
+            self.fixed
+        };
+        if size == 0 {
+            return Err(Error::Unsupported);
+        }
+        let owner = self.media[c.slot];
+        let offset = c.offset;
+        if owner.kind != MDAT || owner.body.depth != 1 || owner.body.end > self.file_end ||
+            offset < owner.body.start || offset > owner.body.end || size as u64 > owner.body.end - offset {
+            return Err(Error::OutsideMedia);
+        }
+        c.offset = offset + size as u64;
+        c.left -= 1;
+        self.cursor = c;
+        self.position += 1;
+        Ok(Some(Sample { offset, size, owner }))
+    }
+}

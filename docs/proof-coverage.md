@@ -50,6 +50,17 @@ one track does not establish that the movie reader returned every track.
 | [AAC](../src/aac.rt) · `skip`, `descriptor`, `frequency`, `config`, `decoder`, `read` | A descriptor advances past a 2–5 byte header and divides the remaining parent into a bounded body and suffix. Successful audio has a positive 24-bit frequency and one or two channels. The read counter grows by at most 36 per `read`. | Supply an `esds` payload including its version and flags. [AAC tests](../tests/aac/check.py) check frequency lookup, descriptor tags, packed fields and unsupported extensions. |
 | [Timing](../src/timing.rt) · `rounded`, `rescale`, `timeline` | `rounded` requires a positive source rate. `rescale` checks both rates, the [ties-up integer formula](timing.md) and the error conditions for zero rates or an out-of-range result. `timeline` preserves the time base and optional tick count and proves microsecond rounding. | [Timing tests](../tests/timing/check.py) check the choice of duration source, edit parsing and formatted strings. The source is declared metadata, which can disagree with packet timing. |
 
+## Sample tables for stream copy
+
+The [sample byte index](index.md) is separate from the metadata CLI. On
+success, [`Index::next`](../src/index.rt) returns a positive size and
+a range contained in one indexed, top-level `mdat` payload within the
+file. The cursor advances by the sample size and the sample count advances
+by one. The proof assumes a stable file and the same walker throughout.
+The [packet comparison](../tests/index/reference.py) checks the mapping
+to actual samples, including a chunk beyond 4 GiB. Containment alone
+cannot prove that a packet is decodable or belongs to the intended track.
+
 ## From an open file to JSON
 
 [`probe::read`](../src/probe.rt) collects codec and timing data for every
