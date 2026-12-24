@@ -1,0 +1,221 @@
+//! Locate one codec configuration without loading sample data or the whole table.
+use crate::boxes::{self, Header, Span, Walker};
+use crate::movie::{Track, VIDE, SOUN};
+use crate::reader::{read_u16, read_u32};
+
+pub const AVC1: u32 = 0x61766331;
+pub const MP4A: u32 = 0x6d703461;
+const AVCC: u32 = 0x61766343;
+const ESDS: u32 = 0x65736473;
+const MINF: u32 = 0x6d696e66;
+const DINF: u32 = 0x64696e66;
+const DREF: u32 = 0x64726566;
+const URL: u32 = 0x75726c20;
+const STBL: u32 = 0x7374626c;
+const STSD: u32 = 0x73747364;
+const SINF: u32 = 0x73696e66;
+const SENC: u32 = 0x73656e63;
+
+#[derive(Clone, Copy)]
+pub struct Description {
+    /// Original sample entry fourcc, AVC1 or MP4A.
+    pub tag: u32,
+    /// avcC or esds body. For esds this includes the full-box version and flags.
+    pub config: Span,
+}
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Io,
+    Malformed,
+    Unsupported,
+}
+
+#[total]
+fn error(e: boxes::Error) -> Error {
+    match e {
+        boxes::Error::Io => Error::Io,
+        _ => Error::Malformed,
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn required(walker: &mut Walker, parent: Span, kind: u32) -> Result<Span, Error>
+    ensures {
+        (s : _) → result ≡ Ok s →
+        (parent.start < s.start) × (s.start ≤ s.end) × (s.end ≤ parent.end)
+    }
+{
+    walker.child(parent, kind).map_err(error)?.ok_or(Error::Malformed)
+}
+
+/// Drop the fixed fields, leaving only the region where child boxes may occur.
+#[total]
+fn children(parent: Span, width: u64) -> Result<Span, Error>
+    ensures {
+        (s : _) → result ≡ Ok s →
+        (s.start ≡ parent.start + width) × (s.start ≤ s.end)
+        × (s.end ≡ parent.end) × (s.depth ≡ parent.depth)
+    }
+{
+    if parent.start > parent.end || width > parent.end - parent.start {
+        return Err(Error::Malformed);
+    }
+    Ok(Span { start: parent.start + width, end: parent.end, depth: parent.depth })
+}
+
+/// Both stsd and dref have version/flags and a count before their entries.
+#[unconfined]
+#[never_panics]
+fn table(walker: &mut Walker, body: Span) -> Result<(Span, u32), Error>
+    ensures {
+        (pair : _) → result ≡ Ok pair →
+        (pair.0.start ≡ body.start + 8) × (pair.0.end ≡ body.end) × (0 < pair.1)
+    }
+{
+    let entries = children(body, 8)?;
+    let mut fields = [0u8; 8];
+    walker.read_at(body, 0, &mut fields).map_err(error)?;
+    let (version_flags, cursor) = read_u32(&fields, 0).map_err(|_| Error::Malformed)?;
+    let (count, _) = read_u32(&fields, cursor).map_err(|_| Error::Malformed)?;
+    if version_flags != 0 {
+        return Err(Error::Unsupported);
+    }
+    if count == 0 {
+        return Err(Error::Malformed);
+    }
+    Ok((entries, count))
+}
+
+/// Resolve the one-based data reference. Accept only self-contained 'url ' entries.
+#[unconfined]
+#[never_panics]
+fn local(walker: &mut Walker, minf: Span, index: u16) -> Result<(), Error> {
+    let dinf = required(walker, minf, DINF)?;
+    let dref = required(walker, dinf, DREF)?;
+    let (entries, mut left) = table(walker, dref)?;
+    if index == 0 || index as u32 > left {
+        return Err(Error::Malformed);
+    }
+    let mut at = entries.start;
+    while at < entries.end {
+        if left == 0 {
+            return Err(Error::Malformed);
+        }
+        let item = walker.next(entries, at).map_err(error)?;
+        if item.kind != URL {
+            return Err(Error::Unsupported);
+        }
+        let mut flags = [0u8; 4];
+        walker.read_at(item.body, 0, &mut flags).map_err(error)?;
+        if u32::from_be_bytes(flags) != 1 {
+            return Err(Error::Unsupported);
+        }
+        if item.body.end - item.body.start != 4 {
+            return Err(Error::Malformed);
+        }
+        at = item.body.end;
+        left -= 1;
+    }
+    if left != 0 {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+/// Check the physical entry count even for unsupported multi-entry tables.
+#[unconfined]
+#[never_panics]
+fn single(walker: &mut Walker, stsd: Span) -> Result<Header, Error>
+    ensures {
+        (h : _) → result ≡ Ok h →
+        (stsd.start + 8 < h.body.start) × (h.body.start ≤ h.body.end) × (h.body.end ≡ stsd.end)
+    }
+{
+    let (entries, count) = table(walker, stsd)?;
+    let first = walker.next(entries, entries.start).map_err(error)?;
+    if count == 1 {
+        if first.body.end != entries.end {
+            return Err(Error::Malformed);
+        }
+        return Ok(first);
+    }
+    let mut at = first.body.end;
+    let mut left = count - 1;
+    while at < entries.end {
+        if left == 0 {
+            return Err(Error::Malformed);
+        }
+        at = walker.next(entries, at).map_err(error)?.body.end;
+        left -= 1;
+    }
+    if left != 0 {
+        return Err(Error::Malformed);
+    }
+    Err(Error::Unsupported)
+}
+
+/// Validate the handler and sample entry together. A protected entry (encv,
+/// enca) or a protection container on a nominally clear entry is unsupported.
+#[unconfined]
+#[never_panics]
+fn describe(walker: &mut Walker, minf: Span, handler: u32, entry: Header) -> Result<Description, Error>
+    ensures {
+        (d : _) → result ≡ Ok d →
+        (d.tag ≡ entry.kind) × (entry.body.start + 28 < d.config.start)
+        × ((d.tag ≡ types.sample-AVC1) ⊎ (d.tag ≡ types.sample-MP4A))
+        × (d.tag ≡ types.sample-AVC1 → (handler ≡ types.movie-VIDE) × (entry.body.start + 78 < d.config.start))
+        × (d.tag ≡ types.sample-MP4A → handler ≡ types.movie-SOUN)
+        × (d.config.start < d.config.end) × (d.config.end ≤ entry.body.end)
+    }
+{
+    let (width, kind) = match entry.kind {
+        AVC1 => (78u64, AVCC),
+        MP4A => (28u64, ESDS),
+        _ => return Err(Error::Unsupported),
+    };
+    if (entry.kind == AVC1 && handler != VIDE) || (entry.kind == MP4A && handler != SOUN) {
+        return Err(Error::Malformed);
+    }
+    let nested = children(entry.body, width)?;
+    let mut fields = [0u8; 4];
+    walker.read_at(entry.body, 6, &mut fields).map_err(error)?;
+    let (index, _) = read_u16(&fields, 0).map_err(|_| Error::Malformed)?;
+    if entry.kind == MP4A && (fields[2] != 0 || fields[3] != 0) {
+        // QuickTime audio versions 1 and 2 have different fixed fields.
+        return Err(Error::Unsupported);
+    }
+    local(walker, minf, index)?;
+    if walker.child(nested, SINF).map_err(error)?.is_some() {
+        return Err(Error::Unsupported);
+    }
+    let config = required(walker, nested, kind)?;
+    if config.start == config.end {
+        return Err(Error::Malformed);
+    }
+    Ok(Description { tag: entry.kind, config })
+}
+
+/// Call once for each track from movie::read, even in format-only mode.
+#[unconfined]
+#[never_panics]
+pub fn read(walker: &mut Walker, track: &Track) -> Result<Description, Error>
+    ensures {
+        (d : _) → result ≡ Ok d →
+        (track.now.mdia.start < d.config.start) × (d.config.start < d.config.end)
+        × (d.config.end ≤ track.now.mdia.end)
+        × ((d.tag ≡ types.sample-AVC1) ⊎ (d.tag ≡ types.sample-MP4A))
+        × (d.tag ≡ types.sample-AVC1 → track.now.handler ≡ types.movie-VIDE)
+        × (d.tag ≡ types.sample-MP4A → track.now.handler ≡ types.movie-SOUN)
+    }
+{
+    let minf = required(walker, track.mdia, MINF)?;
+    let stbl = required(walker, minf, STBL)?;
+    if walker.child(stbl, SENC).map_err(error)?.is_some() {
+        return Err(Error::Unsupported);
+    }
+    let stsd = required(walker, stbl, STSD)?;
+    let entry = single(walker, stsd)?;
+    describe(walker, minf, track.handler, entry)
+}
