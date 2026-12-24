@@ -1,36 +1,91 @@
 # RattleAV
 
-**rattleprobe** reads MP4 track metadata and prints JSON. The parser and CLI are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT. The reader seeks past media payloads, so it can find the movie header at either end of a file without decoding frames.
+**rattleprobe · v0.1 source preview** reads the tracks, dimensions and declared durations of a local MP4 and prints JSON. It seeks past media payloads and works with the movie header at either end. The parser and CLI are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
 
-## Build and run
+[Preview notes](docs/preview.md) · [Compatibility contract](docs/rattleprobe-v0.1.md) · [Proof coverage](docs/proof-coverage.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md)
 
-Use x86-64 Linux with AVX2. The [toolchain guide](docs/toolchain.md) lists dependencies, disk space and offline build instructions. The first build downloads a pinned compiler and standard library.
+## Try it
+
+Use x86-64 Linux with AVX2 and at least 4 GiB of free temporary space. Keep symlinks intact. Each build fetches a pinned 429 MiB toolchain unless you supply a [local archive](docs/toolchain.md). The executable itself runs without FFmpeg, ffprobe or Python.
 
 ```sh
+git clone https://github.com/Dygitz/RattleAV.git
+cd RattleAV
 bash scripts/build.sh
 build/rattleprobe --help
-build/rattleprobe -v error -show_format -show_streams -of json input.mp4
+build/rattleprobe -show_streams input.mp4
 ```
 
-Select either section alone with `-show_streams` or `-show_format`. Use `--` for a filename beginning with a dash. The executable runs without FFmpeg, ffprobe or Python.
+To try a known input, install [FFmpeg with libx264 and AAC](fixtures/README.md), then run these commands from the repository root.
 
 ```sh
-build/rattleprobe -show_streams input.mp4
-build/rattleprobe -show_format -- -clip.mp4
+python3 -B fixtures/generate.py --local
+build/rattleprobe -v error -show_format -show_streams -of json fixtures/generated/pair-front.mp4
 ```
 
-The current [v0.1 subset](docs/rattleprobe-v0.1.md) covers unencrypted, non-fragmented local MP4 files containing [H.264](docs/avc.md) video or [AAC-LC](docs/aac.md) audio, including multiple tracks. Both selectors validate every track. Track IDs and stream order are preserved. Unknown durations are omitted. On an input error the command writes one diagnostic to stderr and returns a nonzero status.
+The example has one second of video and stereo audio. The two clocks use different tick rates. Here is the output with whitespace added.
 
-## Verify the implementation
+```json
+{
+  "streams": [
+    {
+      "index": 0, "id": "0x1", "codec_type": "video", "codec_name": "h264",
+      "codec_tag_string": "avc1", "profile": "High", "level": 11,
+      "width": 160, "height": 90, "time_base": "1/90000",
+      "duration_ts": 90000, "duration": "1.000000"
+    },
+    {
+      "index": 1, "id": "0x2", "codec_type": "audio", "codec_name": "aac",
+      "codec_tag_string": "mp4a", "profile": "LC", "sample_rate": "48000",
+      "channels": 2, "time_base": "1/48000",
+      "duration_ts": 48000, "duration": "1.000000"
+    }
+  ],
+  "format": {
+    "filename": "fixtures/generated/pair-front.mp4", "nb_streams": 2,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "1.000000"
+  }
+}
+```
 
-Run `bash scripts/verify-smoke.sh` to build the CLI, check the proofs and run the synthetic tests. The [proof map](docs/proof-coverage.md) distinguishes proved properties such as byte bounds and exact rounding from behavior checked with examples. The [fixture guide](fixtures/README.md) explains how to generate small files for comparison with ffprobe.
+## Supported files and fields
 
-Library callers can use [`probe::read`](src/probe.rt) on an open file to obtain a typed report independently of [JSON formatting](src/json.rt). The report combines [track headers](docs/movie.md), [sample descriptions](docs/sample.md) and [presentation timing](docs/timing.md).
+Use a seekable, unencrypted, non-fragmented MP4 with local media. The preview accepts multiple [H.264](docs/avc.md) and [AAC-LC](docs/aac.md) tracks in any order. Select one or both sections. Each selector validates every track. Use `--` before a path beginning with a dash.
 
-## Get involved
+| Section | JSON fields | Meaning |
+| --- | --- | --- |
+| `-show_format` | `filename`, `nb_streams`, `format_name`, `duration` | Original path, track count, demuxer name and movie seconds |
+| `-show_streams` | `index`, `id`, `codec_type`, `codec_name`, `codec_tag_string`, `profile` | Array index follows movie order. The hexadecimal track ID comes from the file. |
+| Each stream | `time_base`, `duration_ts`, `duration` | Seconds per tick, integer ticks and seconds to six decimal places |
+| Video | `width`, `height`, `level` | Cropped pixels before rotation and H.264 level code |
+| Audio | `sample_rate`, `channels` | Rate as a decimal string and channel count as an integer |
 
-See the [roadmap](ROADMAP.md) and [first milestone](https://github.com/Dygitz/RattleAV/milestone/1). Reports of metadata discrepancies are most useful with a small reproducible input, the exact command and the expected fields.
+Unknown durations are omitted. A known zero stays zero. [Declared movie timing](docs/timing.md) can differ from ffprobe on [short audio files](fixtures/README.md#when-movie-and-stream-durations-differ). Probing does not validate every compressed packet.
+
+## Errors
+
+For an input error, stdout stays empty and stderr receives one diagnostic.
+
+| Exit | Category | Example |
+| ---: | --- | --- |
+| 2 | Usage | Missing selector or repeated flag |
+| 3 | I/O | File missing or unreadable |
+| 4 | Malformed | Truncated box or duplicate track ID |
+| 5 | Unsupported | Fragmented movie, subtitle track, URL or unsupported edit list |
+
+## Proofs, tests and performance
+
+```sh
+bash scripts/verify-smoke.sh
+python3 -B fixtures/test_compare.py
+python3 -B fixtures/generate.py --local
+python3 -B fixtures/compare.py build/rattleprobe
+```
+
+The [proof map](docs/proof-coverage.md) links byte bounds, cursor progress and exact rounding to their contracts. JSON output, error handling and agreement with ffprobe are tested on examples. Library callers can obtain a typed report through [`probe::read`](src/probe.rt) independently of [JSON formatting](src/json.rt).
+
+On four warm two-track files, fresh rattleprobe processes took 0.52–0.56 ms at the median. Startup accounts for much of the difference from ffprobe. See the [machine, inputs, p95, memory and raw measurements](benchmarks/README.md) before generalizing.
 
 ## License
 
-The project license is undecided. Please discuss licensing and provenance before submitting code or third-party material.
+RattleAV’s original code, documentation and proofs are [MIT licensed](LICENSE). The [preview notes](docs/preview.md#distribution-and-notices) describe the separate build and reference tools.

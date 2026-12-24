@@ -1,18 +1,10 @@
 # RattleAV roadmap
 
-The first useful result is a command that can tell you which tracks a local MP4 contains, their durations and the visible video dimensions without decoding frames. Later work builds on the same readers and timestamp model.
-
-[Milestones](https://github.com/Dygitz/RattleAV/milestones) track progress. The issue links below lead to the acceptance criteria. Release numbers indicate intended order, with no fixed dates.
+The [v0.1 source preview](docs/preview.md) inspects local MP4 files. Try the [two-track example](README.md#try-it) or reproduce the [ffprobe comparison](fixtures/README.md). [Milestones](https://github.com/Dygitz/RattleAV/milestones) track progress with no fixed release dates.
 
 ## Where to start
 
-Three tasks can begin in parallel.
-
-- **Interface** — [#1](https://github.com/Dygitz/RattleAV/issues/1) defines what callers can rely on. Once the fields are agreed, [#4](https://github.com/Dygitz/RattleAV/issues/4) is a small first contribution.
-- **Implementation** — [#2](https://github.com/Dygitz/RattleAV/issues/2) gets one proof running in CI. Then [#5](https://github.com/Dygitz/RattleAV/issues/5) and [#6](https://github.com/Dygitz/RattleAV/issues/6) build the reader that everything else uses.
-- **Reuse** — [#3](https://github.com/Dygitz/RattleAV/issues/3) checks dependencies and licensing before any outside implementation or proofs are incorporated.
-
-For the first end-to-end demo, inspect an MP4 with one H.264 and one AAC track. Compare the declared JSON fields with ffprobe and show that moving the movie header to the end of the file leaves those fields unchanged.
+The next milestone is stream copy. [#17](https://github.com/Dygitz/RattleAV/issues/17) maps compressed samples to file ranges and [#18](https://github.com/Dygitz/RattleAV/issues/18) recovers their timing and sync flags. Both readers feed the [MP4 writer](https://github.com/Dygitz/RattleAV/issues/19).
 
 ## [v0.1 · Inspect MP4 files](https://github.com/Dygitz/RattleAV/milestone/1)
 
