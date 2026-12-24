@@ -1,0 +1,105 @@
+from RattleGenerated.Prelude use
+    Bool, false, true, List, [], drop, length, refl, take, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ⊤
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from native.List use drop_left, length-append, length-drop, length-take_of_le, take_left
+from std.List use append_assoc
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+-- A range is (absolute byte offset, sample size). A placement records
+-- (input offset, output offset, sample size, next output offset).
+abbrev Range : Type 0
+Range = ℕ × ℕ
+
+abbrev Placement : Type 0
+Placement = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub placement : ℕ → Range → Placement
+placement at sample = (sample.0, at, sample.1, at + sample.1)
+
+pub short_word : (n : ℕ) → n < 2 ^ 32 → of_big_endian (big_endian 4 n) ≡ n
+short_word n h = omega h
+
+pub long_word : (n : ℕ) → n < 2 ^ 64 → of_big_endian (big_endian 8 n) ≡ n
+long_word n h = omega h
+
+abbrev Bytes : Type 0
+Bytes = List ℕ
+
+-- The source index may be nonmonotone and bytes may repeat.
+abbrev slice : Bytes → Range → Bytes
+slice file r = take r.1 (drop r.0 file)
+
+abbrev read : Bytes → List Range → List Bytes
+read _ [] = []
+read file (s ∷ rest) = slice file s ∷ read file rest
+
+abbrev plan : ℕ → List Range → List Placement
+plan _ [] = []
+plan at (s ∷ rest) =
+    let p = placement at s in p ∷ plan p.3 rest
+
+-- A flat mdat payload, with any bytes that follow (e.g. moov).
+abbrev emit : Bytes → List Placement → Bytes → Bytes
+emit _ [] tail = tail
+emit file (p ∷ rest) tail = slice file (p.0, p.2) ++ emit file rest tail
+
+-- Each output chunk holds one sample. The read side uses the decoded
+-- big-endian chunk offset and stsz entry to address the byte string.
+abbrev pub encode : Bool → ℕ → Bytes
+encode false n = big_endian 4 n
+encode true n = big_endian 8 n
+
+abbrev offset : Bool → ℕ → ℕ
+offset wide n = of_big_endian (encode wide n)
+
+abbrev index : Bool → List Placement → List Range
+index _ [] = []
+index wide (p ∷ rest) =
+    (offset wide p.1, offset false p.2) ∷ index wide rest
+
+abbrev limit : Bool → ℕ
+limit false = 2 ^ 32
+limit true = 2 ^ 64
+
+offset_roundtrip : (wide : Bool) (at : ℕ) → at < limit wide → offset wide at ≡ at
+offset_roundtrip false = short_word
+offset_roundtrip true = long_word
+
+-- Bounds required of a successful run, independent of the bytes read back.
+abbrev valid : Bool → ℕ → ℕ → List Range → Type 0
+valid _ _ _ [] = ⊤
+valid wide len at (s ∷ rest) =
+    (s.0 + s.1 ≤ len) × (s.1 < 2 ^ 32) × (at < limit wide)
+    × valid wide len (at + s.1) rest
+
+slice_length : (file : Bytes) (s : Range) → s.0 + s.1 ≤ length file → length (slice file s) ≡ s.1
+slice_length file s bound =
+    length-take_of_le s.1 (drop s.0 file) (omega (bound, length-drop s.0 file))
+
+-- Read exactly one sample out of a longer file.
+extract : (prefix sample rest : Bytes) →
+    slice (prefix ++ (sample ++ rest)) (length prefix, length sample) ≡ sample
+extract prefix sample rest = rw (drop_left prefix (sample ++ rest), take_left sample rest) refl
+
+-- List equality preserves sample boundaries and decode order as well as contents.
+-- A track may have arbitrary bytes on either side of its contiguous payload.
+pub roundtrip : (wide : Bool) (file prefix tail : Bytes) (samples : List Range) →
+    valid wide (length file) (length prefix) samples →
+    let ps = plan (length prefix) samples in
+    read (prefix ++ emit file ps tail) (index wide ps) ≡ read file samples
+roundtrip wide file prefix tail [] h = refl
+roundtrip wide file prefix tail (s ∷ rest) h =
+    let b = slice file s in
+    let size = slice_length file s h.0 in
+    let next = length-append prefix b ∙ ap (λ n. length prefix + n) size in
+    let remaining = plan (length prefix + s.1) rest in
+    let after = emit file remaining tail in
+    let head : slice (prefix ++ (b ++ after))
+                     (offset wide (length prefix), of_big_endian (big_endian 4 s.1)) ≡ b =
+          ap₂ (λ a n. slice (prefix ++ (b ++ after)) (a, n))
+              (offset_roundtrip wide (length prefix) h.2)
+              (short_word s.1 h.1 ∙ sym size) ∙ extract prefix b after in
+    let ih = roundtrip wide file (prefix ++ b) tail rest (rw next h.3) in
+    let following : read (prefix ++ (b ++ after)) (index wide remaining) ≡ read file rest =
+          rw (next, append_assoc prefix b after) at ih in
+    ap₂ ◌∷◌ head following

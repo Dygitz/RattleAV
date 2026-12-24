@@ -26,6 +26,12 @@ Choose an unused output name on a Linux filesystem that supports linking `O_TMPF
 
 The [sample index](docs/index.md) finds each byte range. The [packet iterator](docs/packets.md) associates it with timestamps, duration and keyframe status.
 
+To check a copy independently, install ffprobe and run the command below. The [round-trip guide](docs/roundtrip.md) explains the proof of sample order and payload preservation and which conditions the tests check.
+
+```sh
+python3 -B fixtures/roundtrip.py input.mp4 output.mp4
+```
+
 ## Inspect streams
 
 To try a known input, install [FFmpeg with libx264 and AAC](fixtures/README.md), then run these commands from the repository root.
@@ -88,9 +94,9 @@ For an input error, stdout stays empty and stderr receives one diagnostic.
 ## Proofs, tests and performance
 
 ```sh
-bash scripts/verify-smoke.sh
 python3 -B fixtures/test_compare.py
 python3 -B fixtures/generate.py --local
+RATTLE_FIXTURES=fixtures/generated bash scripts/verify-smoke.sh
 python3 -B fixtures/compare.py build/rattleprobe
 ```
 

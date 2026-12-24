@@ -1,4 +1,4 @@
-# What the MP4 parser proves
+# What the MP4 reader and writer prove
 
 The parser proves local properties such as exact byte order, bounded reads
 and integer rounding. A file can satisfy all those checks and still declare
@@ -78,6 +78,20 @@ box, and `media_size` relates the extended media box length to the start
 of the movie and bounds the complete output length. The [writer tests](../tests/writer/check.py)
 walk the emitted tables independently and compare each addressed sample
 with its source. They also reopen ordinary and wide offsets with ffprobe.
+
+## Stream copy and sample order
+
+The [round-trip theorem](../tests/writer/specs/Lib.antt) proves that reading
+the modeled output recovers exactly the source track's ordered list of
+sample byte strings. It covers both chunk offset widths. The production
+writer checks that each placement and encoded table word matches the
+definitions used in the theorem. Correct track mapping, box framing, iteration
+and successful file I/O remain assumptions. See the [conditions and proof](roundtrip.md).
+
+The [independent comparison](../fixtures/roundtrip.py) checks both stored
+packets and playback after edits. It compares timestamps and durations as
+exact rational seconds. With fixtures enabled, [negative controls](../tests/test_roundtrip.py)
+require detection of missing or duplicated samples and timing changes.
 
 ## From an open file to JSON
 
