@@ -1,0 +1,76 @@
+//! Pass only the parent span and an offset relative to its first byte.
+//! Reads and takes return (value, next_offset). Skip returns just next_offset.
+//! Commit the new cursor only on success. The caller's offset is passed by value,
+//! so a failed read leaves it available for retry. File offsets stay outside this API.
+
+ghost { from Rattle.core.specs.Sequences.Slice use between };
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
+ghost { from native.List use take, drop };
+use core::slice::copy_chunk_at;
+
+/// A range outside the parent, described without adding its endpoints.
+#[derive(Drop)]
+pub struct Truncated {
+    pub offset: usize,
+    pub requested: usize,
+}
+
+#[total]
+pub fn skip(input: &[u8], offset: usize, len: usize) -> Result<usize, Truncated>
+    ensures {
+        elim result [
+          Ok next ↦ (next ≡ offset + len) × (next ≤ length input.now)
+        | Err err ↦ (length input.now < offset + len)
+                   × (err.offset ≡ offset) × (err.requested ≡ len)
+        ]
+    }
+{
+    // Check remaining space before adding, even for a request of usize::MAX.
+    if offset > input.len() || len > input.len() - offset {
+        return Err(Truncated { offset, requested: len });
+    }
+    Ok(offset + len)
+}
+
+/// Borrow exactly len bytes. A zero-length take is valid through the end of input.
+#[total]
+pub fn take(input: &[u8], offset: usize, len: usize) -> Result<(&[u8], usize), Truncated>
+    ensures {
+        elim result [
+          Ok pair ↦ (pair.1 ≡ offset + len) × (pair.1 ≤ length input.now)
+                   × (pair.0.now ≡ between input.now offset pair.1)
+        | Err err ↦ (length input.now < offset + len)
+                   × (err.offset ≡ offset) × (err.requested ≡ len)
+        ]
+    }
+{
+    let next = skip(input, offset, len)?;
+    Ok((&input[offset..next], next))
+}
+
+// Each expansion proves the decoded value equals the big-endian interpretation
+// of exactly the requested bytes, as well as proving the bounds and cursor update.
+macro_rules! read_be {
+    ($name:ident, $word:ident, $width:literal) => {
+        #[total]
+        pub fn $name(input: &[u8], offset: usize) -> Result<($word, usize), Truncated>
+            ensures {
+                elim result [
+                  Ok pair ↦ (pair.1 ≡ offset + $width) × (pair.1 ≤ length input.now)
+                           × (pair.0 ≡ of_big_endian (take $width (drop offset input.now)))
+                | Err err ↦ (length input.now < offset + $width)
+                           × (err.offset ≡ offset) × (err.requested ≡ $width)
+                ]
+            }
+        {
+            let next = skip(input, offset, $width)?;
+            let value = $word::from_be_bytes(copy_chunk_at(input, offset));
+            Ok((value, next))
+        }
+    };
+}
+
+read_be!(read_u8, u8, 1);
+read_be!(read_u16, u16, 2);
+read_be!(read_u32, u32, 4);
+read_be!(read_u64, u64, 8);

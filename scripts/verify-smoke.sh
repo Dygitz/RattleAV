@@ -31,15 +31,15 @@ fi
 # Each proof step needs logic libraries in the order in its manifest.
 # The final verdict also models the Linux host.
 rattle() {
-    local step=$1 prefix='' name
-    shift
+    local step=$1 target=$2 prefix='' name
+    shift 2
     if [[ $step == verdict ]]; then prefix=linux_; fi
     local hashes="$sdk/${prefix}logic.hashes"
     local logic=(--checked-logic "$sdk/checked_${prefix}logic" --logic-hashes "$hashes")
     while read -r name _; do
         logic+=(--logic "$name=$sdk/logic/$name/src")
     done < "$hashes"
-    "$sdk/rattle" "$step" --crate-name smoke --threads 2 \
+    "$sdk/rattle" "$step" --crate-name "$target" --threads 2 \
         --library-crates core,os,access,heap,global,alloc,std "${logic[@]}" "$@"
 }
 
@@ -51,21 +51,34 @@ for crate in core os access heap global alloc std; do
 done
 
 prove() {
-    rattle theorem --output "$2" \
+    local target=$1 root=$2 source=$3 output=$4 file
+    local inputs=()
+    for file in "$root"/proofs/*.antt; do
+        inputs+=(--antt "${file##*/}=$file")
+    done
+    for file in "$root"/specs/*.antt; do
+        if [[ -f $file ]]; then inputs+=(--spec "${file##*/}=$file"); fi
+    done
+    rattle theorem "$target" --output "$output" \
         --interface "$sdk/crates/core.rti" --interface "$sdk/crates/std.rti" \
-        "${contracts[@]}" --antt Lib.antt=smoke/proofs/Lib.antt "$1"
+        "${contracts[@]}" "${inputs[@]}" "$source"
 }
 
-prove smoke/main.rt "$work/smoke.theorem"
-test -s "$work/smoke.theorem"
-rattle verdict --output "$work/smoke" "${theorems[@]}" "$work/smoke.theorem"
-test -s "$work/smoke"
-test -x "$work/smoke"
-echo 'Verified the smoke program and built its executable.'
+verify() {
+    local target=$1 root=$2
+    prove "$target" "$root" "$root/main.rt" "$work/$target.theorem"
+    test -s "$work/$target.theorem"
+    rattle verdict "$target" --output "$work/$target" "${theorems[@]}" "$work/$target.theorem"
+    test -s "$work/$target"
+    test -x "$work/$target"
+    echo "Verified and built $target."
+}
+
+verify smoke smoke
 
 # Check that the same proof step rejects a false postcondition for the expected reason.
 sed 's/result ≡ 8/result ≡ 9/' smoke/main.rt > "$work/broken.rt"
-if prove "$work/broken.rt" "$work/broken.theorem" > "$work/negative.log" 2>&1; then
+if prove smoke smoke "$work/broken.rt" "$work/broken.theorem" > "$work/negative.log" 2>&1; then
     echo 'The false postcondition passed verification.' >&2
     exit 1
 fi
@@ -75,3 +88,7 @@ if [[ -e $work/broken.theorem ]] || ! grep -E 'goal returns, .*result ≡ 9' "$w
     exit 1
 fi
 echo 'Confirmed that the verifier rejected the false postcondition.'
+
+verify reader tests/reader
+"$work/reader"
+echo 'Byte reader tests passed.'

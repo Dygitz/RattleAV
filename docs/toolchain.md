@@ -1,4 +1,4 @@
-# Run the first Rattle proof
+# Run the Rattle proofs and tests
 
 From the repository root on **x86-64 Linux with AVX2**, run the same clean build as CI.
 
@@ -27,17 +27,22 @@ RATTLE_ARCHIVE="$HOME/Downloads/stdlib.tar.zst" bash scripts/verify-smoke.sh
 at the beginning of an MP4 box. Its AnTT postcondition requires the returned
 value to equal eight. [The proof file](../smoke/proofs/Lib.antt) selects the
 automatic tactic for the return value and arithmetic overflow obligations.
-This tests the toolchain only. It reads no media and makes no claim about a parser.
+This example tests the toolchain only. It reads no media.
 
 Each run creates a private temporary directory. `rattle theorem` must produce
 a fresh theorem. Then `rattle verdict` must link it with the standard library
-theorems, check the program and emit a nonempty executable. The script never
-runs that executable and removes the temporary directory on exit.
+theorems, check the program and emit a nonempty executable. The script leaves the smoke
+executable unrun and removes the temporary directory on exit.
 
-The last step changes only the postcondition to nine in a temporary copy.
+The negative control changes only the smoke postcondition to nine in a temporary copy.
 Success requires a **failed** proof with the expected return-value diagnostic
 and no theorem. A missing contract, a compiler crash or a successful proof
 of the mutant fails the check.
+
+The script then proves and builds the [reader tests](../tests/reader/main.rt)
+with the same checks, using the [byte reader](../src/reader.rt) directly.
+It runs the resulting test executable and requires a successful exit.
+Keep symlinks intact when checking out the repository on Linux.
 
 To test the failure paths yourself in a disposable checkout, replace
 `result ≡ 8` with `result ≡ 9` in `smoke/main.rt` and rerun the clean build.

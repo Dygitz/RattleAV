@@ -1,0 +1,51 @@
+mod reader;
+
+use reader::{Truncated, read_u8, read_u16, read_u32, read_u64, skip, take};
+
+fn exact_end() {
+    // The leading sentinel forces all four reads to start at a nonzero cursor.
+    let data: &[u8] = &[0, 0x81, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+    assert!(matches!(read_u8(data, 8), Ok((0xef, 9))));
+    assert!(matches!(read_u16(data, 7), Ok((0xcdef, 9))));
+    assert!(matches!(read_u32(data, 5), Ok((0x89ab_cdef, 9))));
+    assert!(matches!(read_u64(data, 1), Ok((0x8123_4567_89ab_cdef, 9))));
+    assert!(matches!(skip(data, 1, 8), Ok(9)));
+    assert!(matches!(take(data, 9, 0), Ok((_, 9))));
+}
+
+fn short_reads() {
+    let data: &[u8] = &[0; 8];
+    assert!(matches!(read_u8(&[], 0), Err(Truncated { offset: 0, requested: 1 })));
+    assert!(matches!(read_u16(data, 7), Err(Truncated { offset: 7, requested: 2 })));
+    assert!(matches!(read_u32(data, 5), Err(Truncated { offset: 5, requested: 4 })));
+    assert!(matches!(read_u64(data, 1), Err(Truncated { offset: 1, requested: 8 })));
+}
+
+fn bounded_child() {
+    // Neither the preceding byte nor the following sibling belongs to this child.
+    let data: &[u8] = &[0xff, 1, 2, 3, 0xff];
+    let Ok((child, next)) = take(data, 1, 3) else { panic!() };
+    assert!(next == 4 && child.len() == 3);
+    let Err(err) = read_u32(child, 0) else { panic!() };
+    let Ok((value, pos)) = read_u16(child, err.offset) else { panic!() };
+    assert!(value == 0x0102 && pos == 2);
+    assert!(matches!(read_u8(child, pos), Ok((3, 3))));
+    assert!(matches!(read_u8(data, next), Ok((0xff, 5))));
+}
+
+fn extreme_lengths() {
+    assert!(matches!(skip(&[], 0, 0), Ok(0)));
+    assert!(matches!(take(&[], 0, 0), Ok((_, 0))));
+    assert!(skip(&[], 1, 0).is_err());
+    assert!(skip(&[0], 1, usize::MAX).is_err());
+    assert!(take(&[0], 1, usize::MAX).is_err());
+    assert!(take(&[0], usize::MAX, 1).is_err());
+    assert!(read_u64(&[0], usize::MAX).is_err());
+}
+
+fn main() {
+    exact_end();
+    short_reads();
+    bounded_child();
+    extreme_lengths();
+}
