@@ -1,0 +1,239 @@
+{
+  "cases": {
+    "audio-end.mp4": {
+      "exit": 0,
+      "stdout": {
+        "format": {
+          "duration": "1.000000",
+          "filename": "audio-end.mp4",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "nb_streams": 1
+        },
+        "streams": [
+          {
+            "channels": 2,
+            "codec_name": "aac",
+            "codec_tag_string": "mp4a",
+            "codec_type": "audio",
+            "duration": "1.000000",
+            "duration_ts": 48000,
+            "id": "0x1",
+            "index": 0,
+            "profile": "LC",
+            "sample_rate": "48000",
+            "time_base": "1/48000"
+          }
+        ]
+      }
+    },
+    "audio-first.mp4": {
+      "exit": 0,
+      "stdout": {
+        "format": {
+          "duration": "1.000000",
+          "filename": "audio-first.mp4",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "nb_streams": 2
+        },
+        "streams": [
+          {
+            "channels": 2,
+            "codec_name": "aac",
+            "codec_tag_string": "mp4a",
+            "codec_type": "audio",
+            "duration": "1.000000",
+            "duration_ts": 48000,
+            "id": "0x1",
+            "index": 0,
+            "profile": "LC",
+            "sample_rate": "48000",
+            "time_base": "1/48000"
+          },
+          {
+            "codec_name": "h264",
+            "codec_tag_string": "avc1",
+            "codec_type": "video",
+            "duration": "1.000000",
+            "duration_ts": 90000,
+            "height": 90,
+            "id": "0x2",
+            "index": 1,
+            "level": 11,
+            "profile": "High",
+            "time_base": "1/90000",
+            "width": 160
+          }
+        ]
+      }
+    },
+    "audio-front.mp4": {
+      "exit": 0,
+      "stdout": {
+        "format": {
+          "duration": "1.000000",
+          "filename": "audio-front.mp4",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "nb_streams": 1
+        },
+        "streams": [
+          {
+            "channels": 2,
+            "codec_name": "aac",
+            "codec_tag_string": "mp4a",
+            "codec_type": "audio",
+            "duration": "1.000000",
+            "duration_ts": 48000,
+            "id": "0x1",
+            "index": 0,
+            "profile": "LC",
+            "sample_rate": "48000",
+            "time_base": "1/48000"
+          }
+        ]
+      }
+    },
+    "fragmented.mp4": {
+      "exit": 5,
+      "stderr_prefix": "rattleprobe: unsupported:"
+    },
+    "pair-end.mp4": {
+      "exit": 0,
+      "stdout": {
+        "format": {
+          "duration": "1.000000",
+          "filename": "pair-end.mp4",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "nb_streams": 2
+        },
+        "streams": [
+          {
+            "codec_name": "h264",
+            "codec_tag_string": "avc1",
+            "codec_type": "video",
+            "duration": "1.000000",
+            "duration_ts": 90000,
+            "height": 90,
+            "id": "0x1",
+            "index": 0,
+            "level": 11,
+            "profile": "High",
+            "time_base": "1/90000",
+            "width": 160
+          },
+          {
+            "channels": 2,
+            "codec_name": "aac",
+            "codec_tag_string": "mp4a",
+            "codec_type": "audio",
+            "duration": "1.000000",
+            "duration_ts": 48000,
+            "id": "0x2",
+            "index": 1,
+            "profile": "LC",
+            "sample_rate": "48000",
+            "time_base": "1/48000"
+          }
+        ]
+      }
+    },
+    "pair-front.mp4": {
+      "exit": 0,
+      "stdout": {
+        "format": {
+          "duration": "1.000000",
+          "filename": "pair-front.mp4",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "nb_streams": 2
+        },
+        "streams": [
+          {
+            "codec_name": "h264",
+            "codec_tag_string": "avc1",
+            "codec_type": "video",
+            "duration": "1.000000",
+            "duration_ts": 90000,
+            "height": 90,
+            "id": "0x1",
+            "index": 0,
+            "level": 11,
+            "profile": "High",
+            "time_base": "1/90000",
+            "width": 160
+          },
+          {
+            "channels": 2,
+            "codec_name": "aac",
+            "codec_tag_string": "mp4a",
+            "codec_type": "audio",
+            "duration": "1.000000",
+            "duration_ts": 48000,
+            "id": "0x2",
+            "index": 1,
+            "profile": "LC",
+            "sample_rate": "48000",
+            "time_base": "1/48000"
+          }
+        ]
+      }
+    },
+    "truncated.mp4": {
+      "exit": 4,
+      "stderr_prefix": "rattleprobe: malformed:"
+    },
+    "video-end.mp4": {
+      "exit": 0,
+      "stdout": {
+        "format": {
+          "duration": "1.000000",
+          "filename": "video-end.mp4",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "nb_streams": 1
+        },
+        "streams": [
+          {
+            "codec_name": "h264",
+            "codec_tag_string": "avc1",
+            "codec_type": "video",
+            "duration": "1.000000",
+            "duration_ts": 90000,
+            "height": 90,
+            "id": "0x1",
+            "index": 0,
+            "level": 11,
+            "profile": "High",
+            "time_base": "1/90000",
+            "width": 160
+          }
+        ]
+      }
+    },
+    "video-front.mp4": {
+      "exit": 0,
+      "stdout": {
+        "format": {
+          "duration": "1.000000",
+          "filename": "video-front.mp4",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "nb_streams": 1
+        },
+        "streams": [
+          {
+            "codec_name": "h264",
+            "codec_tag_string": "avc1",
+            "codec_type": "video",
+            "duration": "1.000000",
+            "duration_ts": 90000,
+            "height": 90,
+            "id": "0x1",
+            "index": 0,
+            "level": 11,
+            "profile": "High",
+            "time_base": "1/90000",
+            "width": 160
+          }
+        ]
+      }
+    }
+  },
+  "reference_build": "7.1.6-0+deb13u1"
+}
