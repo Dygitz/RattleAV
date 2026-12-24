@@ -39,4 +39,6 @@ done
 
 verify rattleprobe src
 python3 -B tests/cli.py "$work/rattleprobe"
-install_probe
+verify rattleav copy
+python3 -B tests/stream_copy.py "$work/rattleav" "$work/rattleprobe"
+install_tools

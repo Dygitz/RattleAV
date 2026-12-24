@@ -8,4 +8,5 @@ fi
 
 source scripts/toolchain.sh
 verify rattleprobe src
-install_probe
+verify rattleav copy
+install_tools

@@ -1,12 +1,15 @@
 # RattleAV
 
-**rattleprobe · v0.1 source preview** reads the tracks, dimensions and declared durations of a local MP4 and prints JSON. It seeks past media payloads and works with the movie header at either end. The parser and CLI are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
+**RattleAV** inspects local MP4 files and copies their compressed tracks into new MP4s. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
 
-[Preview notes](docs/preview.md) · [Compatibility contract](docs/rattleprobe-v0.1.md) · [Proof coverage](docs/proof-coverage.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md)
+- `rattleprobe` prints track metadata, dimensions and declared durations as JSON. It seeks past media payloads and handles movie headers at either end.
+- [`rattleav`](docs/copy.md) copies every supported H.264 and AAC-LC track without re-encoding. It refuses to overwrite an existing path.
+
+[v0.1 preview notes](docs/preview.md) · [Probe compatibility](docs/rattleprobe-v0.1.md) · [Proof coverage](docs/proof-coverage.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md)
 
 ## Try it
 
-Use x86-64 Linux with AVX2 and at least 4 GiB of free temporary space. Keep symlinks intact. Each build fetches a pinned 429 MiB toolchain unless you supply a [local archive](docs/toolchain.md). The executable itself runs without FFmpeg, ffprobe or Python.
+Use x86-64 Linux with AVX2 and at least 4 GiB of free temporary space. Keep symlinks intact. Each build fetches a pinned 429 MiB toolchain unless you supply a [local archive](docs/toolchain.md). Both executables run without FFmpeg, ffprobe or Python.
 
 ```sh
 git clone https://github.com/Dygitz/RattleAV.git
@@ -14,7 +17,16 @@ cd RattleAV
 bash scripts/build.sh
 build/rattleprobe --help
 build/rattleprobe -show_streams input.mp4
+build/rattleav -i input.mp4 -c copy output.mp4
 ```
+
+## Copy streams
+
+Choose an unused output name on a Linux filesystem that supports linking `O_TMPFILE` files. Keep the input unchanged during the copy. The [writer](docs/writer.md) checks all tracks before writing. The CLI publishes the complete file in one step. Unsupported tracks stop the operation. The output can have different offsets and interleaving, and the writer drops unrecognized metadata. See the [copy examples and exit codes](docs/copy.md).
+
+The [sample index](docs/index.md) finds each byte range. The [packet iterator](docs/packets.md) associates it with timestamps, duration and keyframe status.
+
+## Inspect streams
 
 To try a known input, install [FFmpeg with libx264 and AAC](fixtures/README.md), then run these commands from the repository root.
 
@@ -48,9 +60,9 @@ The example has one second of video and stereo audio. The two clocks use differe
 }
 ```
 
-## Supported files and fields
+### Supported files and fields
 
-Use a seekable, unencrypted, non-fragmented MP4 with local media. The preview accepts multiple [H.264](docs/avc.md) and [AAC-LC](docs/aac.md) tracks in any order. Select one or both sections. Each selector validates every track. Use `--` before a path beginning with a dash.
+Use a seekable, unencrypted, non-fragmented MP4 with local media. The probe accepts multiple [H.264](docs/avc.md) and [AAC-LC](docs/aac.md) tracks in any order. Select one or both sections. Each selector validates every track. Use `--` before a path beginning with a dash.
 
 | Section | JSON fields | Meaning |
 | --- | --- | --- |
@@ -62,7 +74,7 @@ Use a seekable, unencrypted, non-fragmented MP4 with local media. The preview ac
 
 Unknown durations are omitted. A known zero stays zero. [Declared movie timing](docs/timing.md) can differ from ffprobe on [short audio files](fixtures/README.md#when-movie-and-stream-durations-differ). Probing does not validate every compressed packet.
 
-## Errors
+### Probe errors
 
 For an input error, stdout stays empty and stderr receives one diagnostic.
 
@@ -85,14 +97,6 @@ python3 -B fixtures/compare.py build/rattleprobe
 The [proof map](docs/proof-coverage.md) links byte bounds, cursor progress and exact rounding to their contracts. JSON output, error handling and agreement with ffprobe are tested on examples. Library callers can obtain a typed report through [`probe::read`](src/probe.rt) independently of [JSON formatting](src/json.rt).
 
 On four warm two-track files, fresh rattleprobe processes took 0.52–0.56 ms at the median. Startup accounts for much of the difference from ffprobe. See the [machine, inputs, p95, memory and raw measurements](benchmarks/README.md) before generalizing.
-
-## Stream copy development
-
-The [sample index](docs/index.md) finds compressed bytes without decoding
-them. The [packet iterator](docs/packets.md) pairs each range with decode
-and presentation timestamps, duration and keyframe status. These are
-library components for the [v0.2 writer](ROADMAP.md). The preview CLI
-continues to report track metadata only.
 
 ## License
 

@@ -1,9 +1,9 @@
 # Run the Rattle proofs and tests
 
 Run these commands from the repository root on **x86-64 Linux with AVX2**.
-To prove and link only the CLI, run `bash scripts/build.sh`. To include
+To prove and link only the two CLIs, run `bash scripts/build.sh`. To include
 the test programs and negative proof check, run the full suite below.
-Both commands install the resulting executable at `build/rattleprobe` on success.
+Both commands install `build/rattleprobe` and `build/rattleav` on success.
 
 ```bash
 bash scripts/verify-smoke.sh
@@ -13,7 +13,8 @@ Use Bash, GNU coreutils, grep, sed, curl with CA certificates, GNU tar, zstd and
 On Ubuntu 24.04, install any missing tools with
 `sudo apt-get install bash coreutils grep sed curl ca-certificates tar zstd python3`.
 Allow at least 4 GiB of temporary disk space on a filesystem that permits execution
-and supports sparse files larger than 5 GiB.
+and supports sparse files larger than 5 GiB. The copy tests need a filesystem
+that allows linking anonymous Linux `O_TMPFILE` files into a directory.
 Set `TMPDIR` to a larger directory if needed. The script uses two compiler threads.
 CI uses the standard Ubuntu 24.04 runner.
 
@@ -80,10 +81,19 @@ The [packet suite](packets.md) also generates short movies with reordered
 frames, variable frame durations, AAC priming and negative composition
 offsets. It compares all timing fields with the associated byte ranges.
 
-Finally the script verifies and links [rattleprobe](../src/main.rt).
+The [writer suite](writer.md) checks output tables and payload addresses for
+both chunk offset widths and uses ffprobe when fixtures are supplied.
+
+The script then verifies and links [rattleprobe](../src/main.rt).
 [CLI tests](../tests/cli.py) invoke this executable with an empty `PATH`.
 They cover argument parsing, JSON escaping, unknown durations, exact
 selector output, non-seekable input and errors in later tracks.
+
+Finally, the script verifies and links [rattleav](../copy/main.rt).
+The [copy tests](../tests/stream_copy.py) cover unsupported options and tracks,
+existing destinations, concurrent publication, forced write failure and
+interruption during a copy. See [stream copy](copy.md) for the Linux file
+operations and their limits.
 
 ## Using the box walker
 

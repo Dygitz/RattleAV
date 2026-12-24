@@ -69,7 +69,8 @@ verify() {
     echo "Verified and built $target."
 }
 
-install_probe() {
+install_tools() {
     install -Dm755 "$work/rattleprobe" build/rattleprobe
-    echo 'Ready: build/rattleprobe'
+    install -Dm755 "$work/rattleav" build/rattleav
+    echo 'Ready: build/rattleprobe and build/rattleav'
 }
