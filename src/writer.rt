@@ -104,6 +104,10 @@ pub struct Placement {
 pub fn place(at: u64, source: u64, size: u32) -> Result<Placement, Error>
     ensures {
         (p : _) → result ≡ Ok p →
+        (p.source, p.start, p.size, p.end) ≡ specs.placement at (source, size)
+    }
+    ensures {
+        (p : _) → result ≡ Ok p →
         (p.source ≡ source) × (p.start ≡ at) × (p.size ≡ size) × (0 < p.size)
         × (p.end ≡ at + size) × (p.end ≤ 2 ^ 63 - 1) × (source + size ≤ 2 ^ 63 - 1)
     }
@@ -129,6 +133,22 @@ pub struct Plan {
     moov: Vec<u8>,
 }
 
+/// Append the placement used by the composition theorem, preserving every prior entry.
+#[never_panics]
+fn push_sample(plan: &mut Plan, source: u64, size: u32) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt →
+        (p : _) × (plan.new.samples ≡ plan.old.samples ++ [ p ])
+        × (plan.new.end ≡ p.end)
+        × ((p.source, p.start, p.size, p.end) ≡ specs.placement plan.old.end (source, size))
+    }
+{
+    let p = place(plan.end, source, size)?;
+    plan.end = p.end;
+    plan.samples.push(p);
+    Ok(())
+}
+
 #[unconfined]
 #[never_panics]
 fn index_track(w: &mut Walker, scale: u32, track: &movie::Track, plan: &mut Plan) -> Result<(), Error> {
@@ -147,9 +167,7 @@ fn index_track(w: &mut Walker, scale: u32, track: &movie::Track, plan: &mut Plan
         return Err(Error::Unsupported);
     }
     while let Some(packet) = packets.next(w).map_err(packet_error)? {
-        let p = place(plan.end, packet.sample.offset, packet.sample.size)?;
-        plan.end = p.end;
-        plan.samples.push(p);
+        push_sample(plan, packet.sample.offset, packet.sample.size)?;
     }
     Ok(())
 }
@@ -167,14 +185,18 @@ fn room(at: usize, n: u64) -> Result<usize, Error>
 }
 
 #[never_panics]
-fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ bytes.now }
+{
     room(out.len(), bytes.len() as u64)?;
     out.extend_from_slice(bytes);
     Ok(())
 }
 
 #[never_panics]
-fn word(out: &mut Vec<u8>, value: u32) -> Result<(), Error> {
+fn word(out: &mut Vec<u8>, value: u32) -> Result<(), Error>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ specs.encode false value }
+{
     append(out, &value.to_be_bytes())
 }
 
@@ -262,6 +284,17 @@ fn narrow(address: u64) -> Result<u32, Error>
 }
 
 #[never_panics]
+fn chunk_offset(out: &mut Vec<u8>, sample: &Placement, wide: bool) -> Result<(), Error>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ specs.encode wide sample.now.start }
+{
+    if wide {
+        append(out, &sample.start.to_be_bytes())
+    } else {
+        word(out, narrow(sample.start)?)
+    }
+}
+
+#[never_panics]
 fn tables(out: &mut Vec<u8>, samples: &[Placement], wide: bool) -> Result<(), Error> {
     if samples.len() > MAX_SAMPLES { return Err(Error::Unsupported); }
     let count = samples.len() as u32;
@@ -289,11 +322,7 @@ fn tables(out: &mut Vec<u8>, samples: &[Placement], wide: bool) -> Result<(), Er
     word(out, 0)?;
     word(out, count)?;
     for sample in samples {
-        if wide {
-            append(out, &sample.start.to_be_bytes())?;
-        } else {
-            word(out, narrow(sample.start)?)?;
-        }
+        chunk_offset(out, sample, wide)?;
     }
     finish(out, positions)
 }

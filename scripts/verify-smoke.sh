@@ -41,4 +41,7 @@ verify rattleprobe src
 python3 -B tests/cli.py "$work/rattleprobe"
 verify rattleav copy
 python3 -B tests/stream_copy.py "$work/rattleav" "$work/rattleprobe"
+if [[ -n ${RATTLE_FIXTURES:-} ]]; then
+    python3 -B tests/test_roundtrip.py "$work/rattleav" "$RATTLE_FIXTURES"
+fi
 install_tools

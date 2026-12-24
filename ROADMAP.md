@@ -1,10 +1,10 @@
 # RattleAV roadmap
 
-The [v0.1 source preview](docs/preview.md) inspects local MP4 files. Try the [two-track example](README.md#try-it) or reproduce the [ffprobe comparison](fixtures/README.md). [Milestones](https://github.com/Dygitz/RattleAV/milestones) track progress with no fixed release dates.
+Use [rattleprobe](docs/preview.md) to inspect a local MP4 and [rattleav](docs/copy.md) to copy its tracks without re-encoding. Try the [two-track example](README.md#try-it) or [check a round trip](docs/roundtrip.md). [Milestones](https://github.com/Dygitz/RattleAV/milestones) track progress with no fixed release dates.
 
 ## Where to start
 
-The next milestone is stream copy. [#17](https://github.com/Dygitz/RattleAV/issues/17) maps compressed samples to file ranges and [#18](https://github.com/Dygitz/RattleAV/issues/18) recovers their timing and sync flags. Both readers feed the [MP4 writer](https://github.com/Dygitz/RattleAV/issues/19).
+The next milestone is decoding and transforming media. [#22](https://github.com/Dygitz/RattleAV/issues/22) defines checked layouts for audio buffers and image planes. The WAV reader, PNG decoder and reference scaler can then build on those layouts independently.
 
 ## [v0.1 · Inspect MP4 files](https://github.com/Dygitz/RattleAV/milestone/1)
 
