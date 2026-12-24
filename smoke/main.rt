@@ -1,0 +1,11 @@
+// Each MP4 box begins with a four-byte size and a four-byte type.
+#[total]
+pub fn box_prefix_bytes() -> u8
+    ensures { result ≡ 8 }
+{
+    4 + 4
+}
+
+fn main() {
+    let _ = box_prefix_bytes();
+}
