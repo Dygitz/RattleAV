@@ -1,0 +1,449 @@
+//! Plan the entire layout before creating a destination. In decode order within
+//! each track, every compressed sample becomes one chunk in the new mdat.
+use crate::boxes::{self, Span, Walker};
+use crate::{index, movie, packets, probe, timing};
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+
+const FTYP: &[u8; 32] = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41";
+const FIRST: u64 = 32 + 16; // ftyp followed by the 16-byte extended mdat header
+const MAX_SAMPLES: usize = 4_194_304;
+const MAX_MOVIE: usize = 134_217_728;
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Io,
+    Malformed,
+    Unsupported,
+    MalformedTrack(u32),
+    UnsupportedTrack(u32),
+}
+
+#[total]
+fn track_error(e: Error, number: u32) -> Error {
+    match e {
+        Error::Io => Error::Io,
+        Error::Unsupported => Error::UnsupportedTrack(number),
+        _ => Error::MalformedTrack(number),
+    }
+}
+
+#[total]
+fn box_error(e: boxes::Error) -> Error {
+    match e {
+        boxes::Error::Io => Error::Io,
+        _ => Error::Malformed,
+    }
+}
+
+#[total]
+fn packet_error(e: packets::Error) -> Error {
+    match e {
+        packets::Error::Io | packets::Error::Index(index::Error::Io) => Error::Io,
+        packets::Error::Unsupported | packets::Error::Overflow |
+        packets::Error::Index(index::Error::Unsupported) |
+        packets::Error::Index(index::Error::Overflow) => Error::Unsupported,
+        _ => Error::Malformed,
+    }
+}
+
+#[total]
+fn header_error(e: movie::Error) -> Error {
+    match e {
+        movie::Error::Box(b) => box_error(b),
+        movie::Error::Fragmented | movie::Error::UnsupportedHandler |
+        movie::Error::UnsupportedVersion => Error::Unsupported,
+        _ => Error::Malformed,
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn required(w: &mut Walker, parent: Span, tag: u32) -> Result<Span, Error> {
+    w.child(parent, tag).map_err(box_error)?.ok_or(Error::Malformed)
+}
+
+// Revisit the track headers only on failure to identify the rejected ordinal.
+// No track may disappear silently, including an unsupported handler.
+#[unconfined]
+#[never_panics]
+fn diagnose(w: &mut Walker, moov: Span, original: movie::Error) -> Error {
+    let mut number = 0u32;
+    let mut at = moov.start;
+    let mut ids = std::collections::BTreeSet::new();
+    while at < moov.end {
+        let Ok(h) = w.next(moov, at) else { break };
+        at = h.body.end;
+        if h.kind == 0x7472616b { // trak
+            if number == u32::MAX { break; }
+            number += 1;
+            match movie::read_track(w, h.body) {
+                Err(e) => return track_error(header_error(e), number),
+                Ok(track) => {
+                    if !ids.insert(track.id) {
+                        return Error::MalformedTrack(number);
+                    }
+                }
+            }
+        }
+    }
+    header_error(original)
+}
+
+#[derive(Clone, Copy)]
+pub struct Placement {
+    pub source: u64,
+    pub start: u64,
+    pub size: u32,
+    pub end: u64,
+}
+
+/// The next chunk starts exactly at the preceding exclusive end. Both ranges
+/// fit in the signed file-position domain used by the Linux target.
+#[total]
+pub fn place(at: u64, source: u64, size: u32) -> Result<Placement, Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (p.source ≡ source) × (p.start ≡ at) × (p.size ≡ size) × (0 < p.size)
+        × (p.end ≡ at + size) × (p.end ≤ 2 ^ 63 - 1) × (source + size ≤ 2 ^ 63 - 1)
+    }
+{
+    let last = i64::MAX as u64 - size as u64;
+    if size == 0 || at > last || source > last {
+        return Err(Error::Unsupported);
+    }
+    Ok(Placement { source, start: at, size, end: at + size as u64 })
+}
+
+#[derive(Clone, Copy)]
+struct TrackPlan {
+    first: usize,
+    end: usize,
+    track: movie::Track,
+}
+
+#[derive(Drop)]
+pub struct Plan {
+    samples: Vec<Placement>,
+    end: u64,
+    moov: Vec<u8>,
+}
+
+#[unconfined]
+#[never_panics]
+fn index_track(w: &mut Walker, scale: u32, track: &movie::Track, plan: &mut Plan) -> Result<(), Error> {
+    probe::codec(w, track).map_err(|e| match e {
+        probe::Error::Io(_) => Error::Io,
+        probe::Error::Malformed(_) => Error::Malformed,
+        probe::Error::Unsupported(_) => Error::Unsupported,
+    })?;
+    timing::stream(w, scale, track).map_err(|e| match e {
+        timing::Error::Io => Error::Io,
+        timing::Error::UnsupportedEdit | timing::Error::Overflow => Error::Unsupported,
+        _ => Error::Malformed,
+    })?;
+    let mut packets = packets::read(w, scale, track).map_err(packet_error)?;
+    if plan.samples.len() > MAX_SAMPLES || packets.count() as u64 > (MAX_SAMPLES - plan.samples.len()) as u64 {
+        return Err(Error::Unsupported);
+    }
+    while let Some(packet) = packets.next(w).map_err(packet_error)? {
+        let p = place(plan.end, packet.sample.offset, packet.sample.size)?;
+        plan.end = p.end;
+        plan.samples.push(p);
+    }
+    Ok(())
+}
+
+// Build only the movie metadata in memory. Recompute every container size
+// from the number of bytes actually emitted, including its own eight bytes.
+#[total]
+fn room(at: usize, n: u64) -> Result<usize, Error>
+    ensures { (end : _) → result ≡ Ok end → (end ≡ at + n) × (end ≤ types.writer-MAX_MOVIE) }
+{
+    if at > MAX_MOVIE || n > (MAX_MOVIE - at) as u64 {
+        return Err(Error::Unsupported);
+    }
+    Ok(at + n as usize)
+}
+
+#[never_panics]
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    room(out.len(), bytes.len() as u64)?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[never_panics]
+fn word(out: &mut Vec<u8>, value: u32) -> Result<(), Error> {
+    append(out, &value.to_be_bytes())
+}
+
+#[never_panics]
+fn begin(out: &mut Vec<u8>, tag: u32) -> Result<usize, Error> {
+    let start = out.len();
+    word(out, 0)?;
+    word(out, tag)?;
+    Ok(start)
+}
+
+#[total]
+fn box_size(start: usize, end: usize) -> Result<u32, Error>
+    ensures { (n : _) → result ≡ Ok n → (8 ≤ n) × (start + n ≡ end) }
+{
+    if start > end || end - start < 8 || end - start > u32::MAX as usize {
+        return Err(Error::Unsupported);
+    }
+    Ok((end - start) as u32)
+}
+
+#[never_panics]
+fn finish(out: &mut Vec<u8>, start: usize) -> Result<(), Error> {
+    let n = box_size(start, out.len())?;
+    out[start..start + 4].copy_from_slice(&n.to_be_bytes());
+    Ok(())
+}
+
+#[unconfined]
+#[never_panics]
+fn leaf(w: &mut Walker, out: &mut Vec<u8>, tag: u32, span: Span) -> Result<(), Error> {
+    if span.start > span.end { return Err(Error::Malformed); }
+    let mark = begin(out, tag)?;
+    let start = out.len();
+    let end = room(start, span.end - span.start)?;
+    out.resize(end, 0);
+    if start > out.len() { return Err(Error::Malformed); }
+    w.read_at(span, 0, &mut out[start..]).map_err(box_error)?;
+    finish(out, mark)
+}
+
+#[unconfined]
+#[never_panics]
+fn keep(w: &mut Walker, out: &mut Vec<u8>, parent: Span, tag: u32) -> Result<(), Error> {
+    let body = required(w, parent, tag)?;
+    leaf(w, out, tag, body)
+}
+
+#[unconfined]
+#[never_panics]
+fn optional(w: &mut Walker, out: &mut Vec<u8>, parent: Span, tag: u32) -> Result<(), Error> {
+    if let Some(body) = w.child(parent, tag).map_err(box_error)? {
+        leaf(w, out, tag, body)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[never_panics]
+fn reject(w: &mut Walker, parent: Span, tag: u32) -> Result<(), Error> {
+    if w.child(parent, tag).map_err(box_error)?.is_some() { return Err(Error::Unsupported); }
+    Ok(())
+}
+
+/// Only roll recovery groups are kept. A group may otherwise describe
+/// encryption or dependencies outside the supported transformation.
+#[unconfined]
+#[never_panics]
+fn group(w: &mut Walker, out: &mut Vec<u8>, stbl: Span, tag: u32) -> Result<(), Error> {
+    if let Some(body) = w.child(stbl, tag).map_err(box_error)? {
+        let mut kind = [0u8; 4];
+        w.read_at(body, 4, &mut kind).map_err(box_error)?;
+        if u32::from_be_bytes(kind) != 0x726f6c6c { return Err(Error::Unsupported); }
+        leaf(w, out, tag, body)?;
+    }
+    Ok(())
+}
+
+#[total]
+fn narrow(address: u64) -> Result<u32, Error>
+    ensures { (n : _) → result ≡ Ok n → n ≡ address }
+{
+    if address > u32::MAX as u64 { return Err(Error::Unsupported); }
+    Ok(address as u32)
+}
+
+#[never_panics]
+fn tables(out: &mut Vec<u8>, samples: &[Placement], wide: bool) -> Result<(), Error> {
+    if samples.len() > MAX_SAMPLES { return Err(Error::Unsupported); }
+    let count = samples.len() as u32;
+    let map = begin(out, 0x73747363)?; // stsc
+    word(out, 0)?;
+    if count == 0 {
+        word(out, 0)?;
+    } else {
+        // One run from chunk 1, one sample per chunk, description 1.
+        word(out, 1)?;
+        word(out, 1)?;
+        word(out, 1)?;
+        word(out, 1)?;
+    }
+    finish(out, map)?;
+    let sizes = begin(out, 0x7374737a)?; // stsz
+    word(out, 0)?;
+    word(out, 0)?;
+    word(out, count)?;
+    for sample in samples {
+        word(out, sample.size)?;
+    }
+    finish(out, sizes)?;
+    let positions = begin(out, if wide { 0x636f3634 } else { 0x7374636f })?;
+    word(out, 0)?;
+    word(out, count)?;
+    for sample in samples {
+        if wide {
+            append(out, &sample.start.to_be_bytes())?;
+        } else {
+            word(out, narrow(sample.start)?)?;
+        }
+    }
+    finish(out, positions)
+}
+
+#[unconfined]
+#[never_panics]
+fn track_boxes(w: &mut Walker, out: &mut Vec<u8>, track: &movie::Track,
+               samples: &[Placement], wide: bool) -> Result<(), Error> {
+    let minf = required(w, track.mdia, 0x6d696e66)?;
+    let stbl = required(w, minf, 0x7374626c)?;
+    reject(w, track.trak, 0x74726566)?; // tref
+    reject(w, stbl, 0x7361696f)?; // saio
+    reject(w, stbl, 0x7361697a)?; // saiz
+    let t = begin(out, 0x7472616b)?;
+    keep(w, out, track.trak, 0x746b6864)?; // tkhd
+    if let Some(edits) = w.child(track.trak, 0x65647473).map_err(box_error)? {
+        let e = begin(out, 0x65647473)?;
+        keep(w, out, edits, 0x656c7374)?; // elst
+        finish(out, e)?;
+    }
+    let m = begin(out, 0x6d646961)?;
+    keep(w, out, track.mdia, 0x6d646864)?; // mdhd
+    keep(w, out, track.mdia, 0x68646c72)?; // hdlr
+    let info = begin(out, 0x6d696e66)?;
+    let video = track.handler == movie::VIDE;
+    let tag = if video { 0x766d6864 } else { 0x736d6864 }; // vmhd or smhd
+    reject(w, minf, if video { 0x736d6864 } else { 0x766d6864 })?;
+    let media = required(w, minf, tag)?;
+    let mut full = [0u8; 4];
+    w.read_at(media, 0, &mut full).map_err(box_error)?;
+    let width = if video { 12 } else { 8 };
+    if media.end - media.start != width { return Err(Error::Malformed); }
+    if u32::from_be_bytes(full) != (if video { 1 } else { 0 }) { return Err(Error::Unsupported); }
+    leaf(w, out, tag, media)?;
+    let dinf = required(w, minf, 0x64696e66)?;
+    let d = begin(out, 0x64696e66)?;
+    keep(w, out, dinf, 0x64726566)?; // dref
+    finish(out, d)?;
+    let table = begin(out, 0x7374626c)?;
+    keep(w, out, stbl, 0x73747364)?; // stsd
+    keep(w, out, stbl, 0x73747473)?; // stts
+    optional(w, out, stbl, 0x73747373)?; // stss
+    optional(w, out, stbl, 0x63747473)?; // ctts
+    tables(out, samples, wide)?;
+    optional(w, out, stbl, 0x73647470)?; // sdtp
+    group(w, out, stbl, 0x73677064)?; // sgpd
+    group(w, out, stbl, 0x73626770)?; // sbgp
+    finish(out, table)?;
+    finish(out, info)?;
+    finish(out, m)?;
+    finish(out, t)
+}
+
+/// The payload starts after ftyp and an extended mdat header. moov begins
+/// at the exclusive end of that mdat. Bound the complete output file too.
+#[total]
+pub fn media_size(end: u64, movie_bytes: usize) -> Result<u64, Error>
+    ensures {
+        (size : _) → result ≡ Ok size →
+        (types.writer-FIRST ≡ 32 + 16) × (16 ≤ size)
+        × (32 + size ≡ end) × (end + movie_bytes ≤ 2 ^ 63 - 1)
+    }
+{
+    if end < FIRST || end > i64::MAX as u64 || movie_bytes as u64 > i64::MAX as u64 - end {
+        return Err(Error::Unsupported);
+    }
+    Ok(end - 32)
+}
+
+/// No output is opened or written in this phase. Decode order, not the input's
+/// physical interleave, determines the output layout.
+#[unconfined]
+#[never_panics]
+pub fn plan(w: &mut Walker, force_wide: bool) -> Result<Plan, Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (types.writer-FIRST ≤ p.end) × (p.end + length p.moov ≤ 2 ^ 63 - 1)
+    }
+{
+    let moov = w.movie().map_err(box_error)?;
+    let movie = movie::read(w).map_err(|e| diagnose(w, moov, e))?;
+    let mut plan = Plan { samples: Vec::new(), end: FIRST, moov: Vec::new() };
+    let mut tracks = Vec::new();
+    let mut number = 0u32;
+    for track in &movie.tracks {
+        if number == u32::MAX { return Err(Error::Unsupported); }
+        number += 1;
+        let first = plan.samples.len();
+        index_track(w, movie.timescale, track, &mut plan).map_err(|e| track_error(e, number))?;
+        tracks.push(TrackPlan { first, end: plan.samples.len(), track: *track });
+    }
+    let wide = force_wide || plan.end > u32::MAX as u64;
+    let root = begin(&mut plan.moov, boxes::MOOV)?;
+    keep(w, &mut plan.moov, moov, 0x6d766864)?; // mvhd
+    let mut ordinal = 0u32;
+    for part in &tracks {
+        if part.first > part.end || part.end > plan.samples.len() || ordinal == u32::MAX {
+            return Err(Error::Malformed);
+        }
+        ordinal += 1;
+        let samples = &plan.samples[part.first..part.end];
+        track_boxes(w, &mut plan.moov, &part.track, samples, wide)
+            .map_err(|e| track_error(e, ordinal))?;
+    }
+    finish(&mut plan.moov, root)?;
+    media_size(plan.end, plan.moov.len())?;
+    Ok(plan)
+}
+
+/// Copy a whole sample from its indexed bytes. Use a fixed buffer regardless
+/// of sample size, and never read padding after the sample.
+#[unconfined]
+#[never_panics]
+fn payload(w: &mut Walker, file: &mut File, p: Placement, buffer: &mut [u8]) -> Result<(), Error> {
+    let root = w.root();
+    let mut at = p.source;
+    let mut left = p.size as u64;
+    if buffer.is_empty() { return Err(Error::Malformed); }
+    while left != 0 {
+        let n = left.min(buffer.len() as u64);
+        if n > u64::MAX - at { return Err(Error::Malformed); }
+        let bytes = &mut buffer[..n as usize];
+        w.read_at(root, at, bytes).map_err(box_error)?;
+        file.write_all(bytes).map_err(|_| Error::Io)?;
+        at += n;
+        left -= n;
+    }
+    Ok(())
+}
+
+/// The output must be a new, empty file. Publish only after a successful write.
+#[unconfined]
+#[never_panics]
+pub fn write(w: &mut Walker, plan: &Plan, file: &mut File) -> Result<(), Error> {
+    if file.metadata().map_err(|_| Error::Io)?.len() != 0 ||
+        file.seek(SeekFrom::Current(0)).map_err(|_| Error::Io)? != 0 {
+        return Err(Error::Io);
+    }
+    let size = media_size(plan.end, plan.moov.len())?;
+    file.write_all(FTYP).map_err(|_| Error::Io)?;
+    file.write_all(b"\x00\x00\x00\x01mdat").map_err(|_| Error::Io)?;
+    file.write_all(&size.to_be_bytes()).map_err(|_| Error::Io)?;
+    let mut buffer = [0u8; 65536];
+    let mut cursor = FIRST;
+    for sample in &plan.samples {
+        if cursor != sample.start { return Err(Error::Malformed); }
+        payload(w, file, *sample, &mut buffer)?;
+        cursor = sample.end;
+    }
+    if cursor != plan.end { return Err(Error::Malformed); }
+    file.write_all(&plan.moov).map_err(|_| Error::Io)?;
+    Ok(())
+}

@@ -137,7 +137,7 @@ fn handler_type(walker: &mut Walker, body: Span) -> Result<u32, Error> {
 
 #[unconfined]
 #[never_panics]
-fn read_track(walker: &mut Walker, trak: Span) -> Result<Track, Error>
+pub fn read_track(walker: &mut Walker, trak: Span) -> Result<Track, Error>
     ensures {
         (it : _) → result ≡ Ok it →
         (it.trak ≡ trak) × (trak.start < it.mdia.start) × (it.mdia.start ≤ it.mdia.end)

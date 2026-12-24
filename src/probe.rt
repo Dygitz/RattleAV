@@ -63,7 +63,7 @@ fn timing_error(error: timing::Error) -> Error {
 
 #[unconfined]
 #[never_panics]
-fn codec(walker: &mut Walker, track: &movie::Track) -> Result<Codec, Error> {
+pub fn codec(walker: &mut Walker, track: &movie::Track) -> Result<Codec, Error> {
     let entry = sample::read(walker, track).map_err(|e| match e {
         sample::Error::Io => Error::Io("cannot read sample description"),
         sample::Error::Malformed => Error::Malformed("invalid sample description"),
