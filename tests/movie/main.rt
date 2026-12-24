@@ -1,0 +1,33 @@
+//! Print raw header fields, before presentation-time or codec interpretation.
+mod reader;
+mod boxes;
+mod movie;
+
+use boxes::Walker;
+use movie::Error;
+use std::fs::File;
+
+#[unconfined]
+fn run() -> Result<(), Error> {
+    let path = std::env::args().nth(1).ok_or(Error::Box(boxes::Error::Io))?;
+    let file = File::open(path).map_err(|_| Error::Box(boxes::Error::Io))?;
+    let mut walker = Walker::new(file).map_err(Error::Box)?;
+    let movie = movie::read(&mut walker)?;
+    println!("{} {:?} {}", movie.timescale, movie.duration, movie.tracks.len());
+    for track in &movie.tracks {
+        println!("{} {} {} {:?} {} {:?}", track.id, track.handler, track.language,
+            track.track_duration, track.timescale, track.duration);
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            println!("{:?}", error);
+            1
+        }
+    }
+}
