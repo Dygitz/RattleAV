@@ -21,6 +21,14 @@ pub struct Header {
     pub body: Span,
 }
 
+/// File-level facts, independent of the movie metadata policy.
+#[derive(Drop)]
+pub struct Layout {
+    pub movie: Span,
+    pub has_mdat: bool,
+    pub has_moof: bool,
+}
+
 #[derive(Debug, Drop)]
 pub enum Error {
     Io,
@@ -30,6 +38,7 @@ pub enum Error {
     Depth,
     MissingMovie,
     DuplicateMovie,
+    DuplicateChild,
 }
 
 /// Validate a size before adding it to a file offset. A UUID adds a 16-byte
@@ -77,7 +86,7 @@ impl Walker {
         Span { start: 0, end: self.length, depth: 0 }
     }
 
-    /// Bytes returned by completed header reads, even for rejected boxes.
+    /// Bytes returned by completed reads, even for rejected boxes.
     #[total]
     pub fn bytes_read(&self) -> u64 {
         self.read
@@ -134,12 +143,81 @@ impl Walker {
         bounded(parent, at, kind, size, short == 1)
     }
 
+    /// Read exactly buf.len() bytes at an offset relative to this payload.
+    /// Check the entire request before seeking, even if another box follows.
+    #[unconfined]
+    #[never_panics]
+    pub fn read_at(&mut self, parent: Span, offset: u64, buf: &mut [u8]) -> Result<(), Error>
+        ensures { self.new.length ≡ self.old.length }
+        ensures { self.new.read ≤ self.old.read + length buf.old }
+        ensures {
+            result ≡ Ok tt → (parent.start + offset + length buf.old ≤ parent.end)
+                              × (parent.end ≤ self.old.length)
+        }
+    {
+        if parent.end > self.length || parent.start > parent.end || offset > parent.end - parent.start {
+            return Err(Error::Truncated);
+        }
+        let at = parent.start + offset;
+        let count = buf.len() as u64;
+        if count > parent.end - at {
+            return Err(Error::Truncated);
+        }
+        self.file.seek(SeekFrom::Start(at)).map_err(|_| Error::Io)?;
+        self.file.read_exact(buf).map_err(|_| Error::Io)?;
+        self.read = self.read.saturating_add(count);
+        Ok(())
+    }
+
+    /// Find the first child of this kind, returning its payload.
+    #[unconfined]
+    #[never_panics]
+    fn first(&mut self, parent: Span, kind: u32) -> Result<Option<Span>, Error>
+        ensures {
+            (it : _) → result ≡ Ok (Some it) →
+            (parent.start < it.start) × (it.start ≤ it.end) × (it.end ≤ parent.end)
+            × (it.depth ≡ parent.depth + 1)
+        }
+    {
+        let mut at = parent.start;
+        while at < parent.end {
+            let header = self.next(parent, at)?;
+            if header.kind == kind {
+                return Ok(Some(header.body));
+            }
+            at = header.body.end;
+        }
+        Ok(None)
+    }
+
+    /// Require uniqueness if present. Also validate all trailing siblings.
+    #[unconfined]
+    #[never_panics]
+    pub fn child(&mut self, parent: Span, kind: u32) -> Result<Option<Span>, Error>
+        ensures {
+            (it : _) → result ≡ Ok (Some it) →
+            (parent.start < it.start) × (it.start ≤ it.end) × (it.end ≤ parent.end)
+            × (it.depth ≡ parent.depth + 1)
+        }
+    {
+        let found = self.first(parent, kind)?;
+        if let Some(body) = found {
+            let tail = Span { start: body.end, ..parent };
+            if self.first(tail, kind)?.is_some() {
+                return Err(Error::DuplicateChild);
+            }
+        }
+        Ok(found)
+    }
+
     /// Find one movie anywhere in the file. Check the trailing siblings too.
     #[unconfined]
     #[never_panics]
-    pub fn movie(&mut self) -> Result<Span, Error> {
+    pub fn layout(&mut self) -> Result<Layout, Error> {
         let root = self.root();
         let mut movie = None;
+        let mut has_mdat = false;
+        let mut has_moof = false;
         let mut at = root.start;
         while at < root.end {
             let header = self.next(root, at)?;
@@ -148,9 +226,20 @@ impl Walker {
                     return Err(Error::DuplicateMovie);
                 }
                 movie = Some(header.body);
+            } else if header.kind == 0x6d646174 { // mdat
+                has_mdat = true;
+            } else if header.kind == 0x6d6f6f66 { // moof
+                has_moof = true;
             }
             at = header.body.end;
         }
-        movie.ok_or(Error::MissingMovie)
+        let movie = movie.ok_or(Error::MissingMovie)?;
+        Ok(Layout { movie, has_mdat, has_moof })
+    }
+
+    #[unconfined]
+    #[never_panics]
+    pub fn movie(&mut self) -> Result<Span, Error> {
+        Ok(self.layout()?.movie)
     }
 }

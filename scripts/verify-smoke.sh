@@ -89,9 +89,16 @@ if [[ -e $work/broken.theorem ]] || ! grep -E 'goal returns, .*result ≡ 9' "$w
 fi
 echo 'Confirmed that the verifier rejected the false postcondition.'
 
-verify reader tests/reader
-"$work/reader"
-echo 'Byte reader tests passed.'
-
-verify boxes tests/boxes
-python3 tests/boxes/check.py "$work/boxes"
+# Each suite links the production modules it exercises. A file-based
+# suite supplies check.py to drive its executable with synthetic inputs.
+for root in tests/*; do
+    [[ -d $root ]] || continue
+    target=${root##*/}
+    verify "$target" "$root"
+    if [[ $target == reader ]]; then
+        "$work/$target"
+        echo 'Byte reader tests passed.'
+    else
+        python3 -B "$root/check.py" "$work/$target" ${RATTLE_FIXTURES:+"$RATTLE_FIXTURES"}
+    fi
+done

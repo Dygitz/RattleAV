@@ -45,11 +45,19 @@ with the same checks, using the [byte reader](../src/reader.rt) directly.
 It runs the resulting test executable and requires a successful exit.
 Keep symlinks intact when checking out the repository on Linux.
 
-Finally the script verifies the [box walker](../src/boxes.rt) and runs its
+The script also verifies the [box walker](../src/boxes.rt) and runs its
 [test executable](../tests/boxes/main.rt) on [synthetic files](../tests/boxes/check.py).
 One case seeks past a sparse 5 GiB media payload and expects exactly 32 bytes
 from completed reads (16 for `mdat`, 8 for `moov`, 8 for `trak`). Python creates
 the sparse file in the temporary directory and removes it after the run.
+
+The [movie tests](../tests/movie/check.py) read metadata and check track
+order and isolation. See the [movie reader](movie.md) for the API and limits.
+
+Each directory under `tests/` is a separate crate with `main.rt` and
+`proofs/Lib.antt`. The script verifies every crate, then runs the reader
+unit tests directly or passes the linked executable to the suite's `check.py`.
+The default checks require no FFmpeg installation or generated fixtures.
 
 ## Using the box walker
 
@@ -58,7 +66,7 @@ the single movie payload or `root()` for the whole file. Starting at
 `parent.start`, call `next(parent, at)` while `at < parent.end`. Set `at`
 to the returned `header.body.end` even for unknown boxes. Descend into known
 containers by repeating the walk on `header.body`. Offsets are absolute
-`u64` values. The byte reader uses local indices in an eight-byte buffer.
+`u64` values. The byte reader uses local indices in a bounded buffer.
 
 A size of zero consumes the rest of the file at top level only. Depth starts
 at zero for the file and is limited to 16 for boxes. The walker validates
