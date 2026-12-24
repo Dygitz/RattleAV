@@ -86,6 +86,14 @@ The [proof map](docs/proof-coverage.md) links byte bounds, cursor progress and e
 
 On four warm two-track files, fresh rattleprobe processes took 0.52–0.56 ms at the median. Startup accounts for much of the difference from ffprobe. See the [machine, inputs, p95, memory and raw measurements](benchmarks/README.md) before generalizing.
 
+## Stream copy development
+
+The [sample index](docs/index.md) finds compressed bytes without decoding
+them. The [packet iterator](docs/packets.md) pairs each range with decode
+and presentation timestamps, duration and keyframe status. These are
+library components for the [v0.2 writer](ROADMAP.md). The preview CLI
+continues to report track metadata only.
+
 ## License
 
 RattleAV’s original code, documentation and proofs are [MIT licensed](LICENSE). The [preview notes](docs/preview.md#distribution-and-notices) describe the separate build and reference tools.

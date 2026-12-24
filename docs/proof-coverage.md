@@ -61,6 +61,14 @@ The [packet comparison](../tests/index/reference.py) checks the mapping
 to actual samples, including a chunk beyond 4 GiB. Containment alone
 cannot prove that a packet is decodable or belongs to the intended track.
 
+The [packet iterator](packets.md) keeps that range with its timing.
+[Its constructor and next step](../src/packets.rt) start the decode clock at
+zero and advance it by exactly each returned duration without wrapping.
+They also check the relation between the two timestamps and the composition
+offset. [Live tests](../tests/packets/reference.py) compare the resulting
+packet sequence with ffprobe, including byte positions and sync flags.
+The proofs do not establish which durations the file should declare.
+
 ## From an open file to JSON
 
 [`probe::read`](../src/probe.rt) collects codec and timing data for every
