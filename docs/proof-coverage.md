@@ -1,0 +1,120 @@
+# What the MP4 parser proves
+
+The parser proves local properties such as exact byte order, bounded reads
+and integer rounding. A file can satisfy all those checks and still declare
+the wrong duration. Use the [v0.1 compatibility contract](rattleprobe-v0.1.md)
+to review the intended behavior and the map below to see how we check it.
+
+## Reproduce the checks
+
+Run this command from a stable checkout with symlinks intact. It covers
+every row in the map. The [toolchain guide](toolchain.md) lists the Linux
+requirements and how to use a local copy of the pinned archive.
+
+```sh
+bash scripts/verify-smoke.sh
+```
+
+For each suite, the [script](../scripts/verify-smoke.sh) proves the Rattle
+program with `rattle theorem`, links the standard library theorems with
+`rattle verdict`, checks the output files and runs the resulting test driver.
+The drivers link to the source modules through symlinks. Their
+`proofs/Lib.antt` files select the automatic tactic. The Python harnesses
+generate inputs and check results outside the proof system.
+
+For additional comparisons, install the [pinned fixture tools](../fixtures/README.md)
+and run the following commands. These tests exercise real container layouts
+and compare selected fields with reference output. They do not extend the
+contracts.
+
+```sh
+python3 fixtures/generate.py
+RATTLE_FIXTURES=fixtures/generated bash scripts/verify-smoke.sh
+```
+
+## Contract map
+
+Read each `ensures` in the linked source with its function signature.
+Success properties concern the value returned by that function. A caller
+can only rely on what the contract states. In particular, a guarantee for
+one track does not establish that the movie reader returned every track.
+
+| Source and contract | Checked by the proof | Inputs and behavior checked by tests |
+| --- | --- | --- |
+| [Byte reader](../src/reader.rt) · `skip`, `take`, `read_be!` | Successful reads advance by exactly their width within the supplied slice. The borrowed subrange and big-endian values for 1, 2, 4 and 8 bytes are exact. On failure the request exceeds the slice and the error retains its offset and length. | The caller chooses the parent slice and passes the cursor by value. [Reader tests](../tests/reader/main.rt) exercise exact ends, sibling boundaries and maximum lengths. |
+| [Box traversal](../src/boxes.rt) · `bounded`, `Walker::next`, `child` | Given a parent span, each accepted child lies within it at depth one greater. Its end exceeds the input cursor. A single `next` increases the read counter by at most 16. | [Box tests](../tests/boxes/check.py) check header widths, layout, depth policy and the observed 32-byte count across a sparse 5 GiB payload. |
+| [Payload access](../src/boxes.rt) · `Walker::read_at` | On success, parent start plus relative offset plus buffer length is at most the parent end, which is at most the captured file length. Counter growth is bounded by the buffer length. | Use a span from the same stable file. [Movie tests](../tests/movie/check.py) put valid siblings immediately after incomplete fields. |
+| [Movie](../src/movie.rt) · `duration`, `read_track`, `read` | `duration` returns unknown exactly for the supplied sentinel. A successful track retains its span, contains its media span and has positive ID and media clock. A successful movie has a positive clock and at least one track. | [Movie tests](../tests/movie/check.py) check field offsets, sentinel choice by version, order, uniqueness, required headers and fragment rejection. |
+| [Sample descriptions](../src/sample.rt) · `children`, `table`, `single`, `describe`, `read` | The accepted entry ends at the table boundary. Its tag is preserved and matches the handler. The configuration starts beyond the fixed fields and is nonempty inside the entry. The public result stays inside the track's media span. | Supply a track from the movie reader. [Sample tests](../tests/sample/check.py) check entry counts, local data references, protection markers and the choice of configuration box. |
+| [H.264](../src/avc.rt) · `take`, `dimension`, `sequence`, `read` | Successful configuration reads advance exactly within the supplied span. For the supplied 4:2:0 crop offsets and field flag, `dimension` proves the [crop equation](avc.md). Reported dimensions are positive and fit `u32`. | Supply an `avcC` payload. [AVC tests](../tests/avc/check.py) check parameter set syntax, crop inputs, profile and level. |
+| [AAC](../src/aac.rt) · `skip`, `descriptor`, `frequency`, `config`, `decoder`, `read` | A descriptor advances past a 2–5 byte header and divides the remaining parent into a bounded body and suffix. Successful audio has a positive 24-bit frequency and one or two channels. The read counter grows by at most 36 per `read`. | Supply an `esds` payload including its version and flags. [AAC tests](../tests/aac/check.py) check frequency lookup, descriptor tags, packed fields and unsupported extensions. |
+| [Timing](../src/timing.rt) · `rounded`, `rescale`, `timeline` | `rounded` requires a positive source rate. `rescale` checks both rates, the [ties-up integer formula](timing.md) and the error conditions for zero rates or an out-of-range result. `timeline` preserves the time base and optional tick count and proves microsecond rounding. | [Timing tests](../tests/timing/check.py) check the choice of duration source, edit parsing and formatted strings. The source is declared metadata, which can disagree with packet timing. |
+
+## File I/O and resource limits
+
+`Walker::new` takes a file length from the operating system. Use a stable,
+seekable file throughout inspection. The walker checks absolute `u64` ranges
+and fills local buffers. The byte reader interprets the bytes in those buffers.
+The proofs do not connect the buffer contents to a snapshot of a file on disk
+or establish that a seek or read will succeed. A short declared range can
+therefore produce a different error from an operating system failure.
+The saturating counter records completed reads, including repeat reads.
+It does not measure physical disk traffic or time.
+
+- The file is depth zero. The walker accepts boxes through depth 16. Only
+  containers the caller descends into count. Unknown payloads are skipped.
+- The movie reader stores a vector of tracks and a set of IDs. Memory grows
+  with the track count. There is no fixed cap on total metadata, siblings,
+  runtime or process memory.
+- One AVC parameter set is at most 65,535 input bytes. The reader processes
+  one picture parameter set at a time. AAC descriptor bodies have a 28-bit
+  length and the audio configuration buffer holds eight bytes. These bounds
+  do not cover all allocations.
+- Timing uses 128-bit intermediates. An edited stream requiring more than
+  `u64::MAX` media ticks returns `Overflow`. The test drivers and the proof
+  build also need ordinary system resources. See the [address-space notes](toolchain.md#using-the-box-walker)
+  before imposing a virtual memory limit.
+
+## Failure checks
+
+The synthetic suites run on every proof build. Outcomes here are library
+results reported by the test drivers, independent of CLI diagnostic formatting.
+
+| Suite and case | Condition | Expected outcome |
+| --- | --- | --- |
+| Boxes · `short-sibling-1` through `short-sibling-15` | Each incomplete prefix of a 16-byte header follows a valid child. An adjacent media box supplies bytes outside the parent. | `Truncated` for every prefix |
+| Boxes · `uuid-width`, `extended-uuid` | A large-size UUID header needs 32 bytes even when more data follows. | 31 bytes gives `Small`, 32 succeeds |
+| Boxes · `nested-overflow` | A child declares the largest possible 64-bit size at a nonzero offset. | `Truncated` |
+| Boxes · `siblings-at-limit`, `deep-second-sibling` | Two siblings at depth 16, then a variant with a child in the second sibling. | Siblings succeed, depth 17 gives `Depth` |
+| Movie · `duplicate-across-versions`, `late-zero-clock`, `conflicting-handlers` | Later tracks reuse a prior ID across header versions, declare a zero timescale or contain two competing handlers. | `DuplicateId`, `ZeroTimescale`, `Box(DuplicateChild)` respectively |
+| Movie · `mixed-sentinels` | Two tracks declare the same duration value, 4,294,967,295, at different field widths. | Unknown for version 0, known for version 1 |
+
+The build also tests the verifier itself. It changes the smoke program's
+expected result from eight to nine in a temporary copy and requires the
+specific rejected postcondition with no theorem. Any unexpected failure
+during a normal proof or verdict makes the script exit unsuccessfully.
+
+For a separate parser regression check, use a disposable checkout. In
+`src/reader.rt`, change only `Ok(offset + len)` in `skip` to `Ok(offset)`.
+Run `bash scripts/verify-smoke.sh`. The verifier must reject the unchanged
+cursor because a successful nonempty skip must advance. Check for a proof
+diagnostic naming `skip` and a nonzero script exit. A download failure or
+a compiler crash does not demonstrate that the contract caught the change.
+
+## What a passing build assumes
+
+The [pinned Rattle threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md)
+describes the trusted compiler and AnTT components. Proofs concern the
+compiler's intermediate representation. They rely on correct lowering of
+the source and its clauses, the proof checker, library contracts, driver,
+bootstrap binary and models of x86-64 and Linux. The script checks for AVX2.
+That check alone cannot establish that the host matches the machine model.
+The [bundle hashes](toolchain.md#pinned-dependencies-and-trust) identify the
+download. We trust the bundled checked logic and library theorems.
+
+`#[total]` checks termination and absence of panics under the toolchain's
+assumptions. `#[never_panics]` alone permits nontermination. File operations
+may block. Resource exhaustion can still abort a verified process. The tests
+can fail assertions and the Python harnesses and shell scripts have no Rattle
+proof. No contract establishes full MP4 compliance, decodability or equality
+with ffprobe for all files.
