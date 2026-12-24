@@ -1,0 +1,41 @@
+//! Print sample ranges in movie track order and per-track decode order.
+mod boxes;
+mod reader;
+mod movie;
+mod sample;
+mod index;
+
+use boxes::Walker;
+use std::fs::File;
+
+#[unconfined]
+fn emit(walker: &mut Walker, track: &movie::Track) -> Result<(), index::Error> {
+    let mut samples = index::read(walker, track)?;
+    let mut remaining = samples.count();
+    while let Some(item) = samples.next(walker)? {
+        if remaining == 0 {
+            return Err(index::Error::CountMismatch);
+        }
+        println!("{} {} {}", track.id, item.offset, item.size);
+        remaining -= 1;
+    }
+    if remaining != 0 || samples.next(walker)?.is_some() {
+        return Err(index::Error::CountMismatch);
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(file) = File::open(path) else { return 3 };
+    let Ok(mut walker) = Walker::new(file) else { return 3 };
+    let Ok(movie) = movie::read(&mut walker) else { return 4 };
+    for track in &movie.tracks {
+        if let Err(error) = emit(&mut walker, track) {
+            eprintln!("{:?}", error);
+            return 1;
+        }
+    }
+    0
+}

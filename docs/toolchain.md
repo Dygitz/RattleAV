@@ -64,6 +64,18 @@ Each directory under `tests/` is a separate crate with `main.rt` and
 `proofs/Lib.antt`. The script verifies every crate, then runs the reader
 unit tests directly or passes the linked executable to the suite's `check.py`.
 The default checks require no FFmpeg installation or generated fixtures.
+CI also runs the file-based comparisons. To reproduce that workflow, install
+[the reference tools](../fixtures/README.md), then run the following commands.
+
+```sh
+python3 -B fixtures/test_compare.py
+python3 -B fixtures/generate.py --local
+RATTLE_FIXTURES=fixtures/generated bash scripts/verify-smoke.sh
+python3 -B fixtures/compare.py build/rattleprobe
+```
+
+The [index suite](index.md) compares each sample position and size with
+ffprobe. Its temporary 64-bit offset case needs sparse file support.
 
 Finally the script verifies and links [rattleprobe](../src/main.rt).
 [CLI tests](../tests/cli.py) invoke this executable with an empty `PATH`.
