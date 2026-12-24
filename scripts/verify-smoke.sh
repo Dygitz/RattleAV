@@ -92,3 +92,6 @@ echo 'Confirmed that the verifier rejected the false postcondition.'
 verify reader tests/reader
 "$work/reader"
 echo 'Byte reader tests passed.'
+
+verify boxes tests/boxes
+python3 tests/boxes/check.py "$work/boxes"

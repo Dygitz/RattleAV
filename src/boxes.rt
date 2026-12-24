@@ -1,0 +1,156 @@
+//! MP4 sibling traversal. Absolute file positions never index a memory slice.
+use crate::reader::{read_u32, read_u64};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+pub const MOOV: u32 = 0x6d6f6f76;
+const UUID: u32 = 0x75756964;
+const MAX_DEPTH: u8 = 16;
+
+/// Half-open payload range. Depth zero denotes the entire file.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub depth: u8,
+}
+
+#[derive(Drop)]
+pub struct Header {
+    pub kind: u32,
+    pub body: Span,
+}
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Io,
+    Truncated,
+    Small,
+    NestedEof,
+    Depth,
+    MissingMovie,
+    DuplicateMovie,
+}
+
+/// Validate a size before adding it to a file offset. A UUID adds a 16-byte
+/// user type to the header. No caller needs to read that type to skip the box.
+#[total]
+fn bounded(parent: Span, at: u64, kind: u32, size: u64, extended: bool) -> Result<Header, Error>
+    ensures {
+        (h : _) → result ≡ Ok h →
+        (parent.start ≤ at) × (at < h.body.start) × (h.body.start ≤ h.body.end)
+        × (at < h.body.end) × (h.body.end ≤ parent.end) × (h.body.depth ≡ parent.depth + 1)
+    }
+{
+    if parent.depth >= MAX_DEPTH {
+        return Err(Error::Depth);
+    }
+    if at < parent.start || at > parent.end || size > parent.end - at {
+        return Err(Error::Truncated);
+    }
+    let width = if extended { 16u64 } else { 8u64 };
+    let width = if kind == UUID { width + 16 } else { width };
+    if size < width {
+        return Err(Error::Small);
+    }
+    let body = Span { start: at + width, end: at + size, depth: parent.depth + 1 };
+    Ok(Header { kind, body })
+}
+
+#[derive(Drop)]
+pub struct Walker {
+    file: File,
+    length: u64,
+    read: u64,
+}
+
+impl Walker {
+    #[unconfined]
+    #[never_panics]
+    pub fn new(file: File) -> Result<Walker, Error> {
+        let length = file.metadata().map_err(|_| Error::Io)?.len();
+        Ok(Walker { file, length, read: 0 })
+    }
+
+    #[total]
+    pub fn root(&self) -> Span {
+        Span { start: 0, end: self.length, depth: 0 }
+    }
+
+    /// Bytes returned by completed header reads, even for rejected boxes.
+    #[total]
+    pub fn bytes_read(&self) -> u64 {
+        self.read
+    }
+
+    #[unconfined]
+    #[never_panics]
+    fn word_pair(&mut self) -> Result<[u8; 8], Error>
+        ensures { self.new.read ≤ self.old.read + 8 }
+        ensures { self.new.length ≡ self.old.length }
+    {
+        let mut bytes = [0u8; 8];
+        self.file.read_exact(&mut bytes).map_err(|_| Error::Io)?;
+        self.read = self.read.saturating_add(bytes.len() as u64);
+        Ok(bytes)
+    }
+
+    /// Start at parent.start and stop at parent.end. For the next sibling
+    /// pass the previous header's body.end. Unknown types need no special case.
+    #[unconfined]
+    #[never_panics]
+    pub fn next(&mut self, parent: Span, at: u64) -> Result<Header, Error>
+        ensures { self.new.read ≤ self.old.read + 16 }
+        ensures { self.new.length ≡ self.old.length }
+        ensures {
+            (h : _) → result ≡ Ok h →
+            (parent.start ≤ at) × (at < h.body.start) × (h.body.start ≤ h.body.end)
+            × (at < h.body.end) × (h.body.end ≤ parent.end) × (h.body.depth ≡ parent.depth + 1)
+        }
+    {
+        if parent.end > self.length || at < parent.start || at > parent.end || parent.end - at < 8 {
+            return Err(Error::Truncated);
+        }
+        self.file.seek(SeekFrom::Start(at)).map_err(|_| Error::Io)?;
+        let bytes = self.word_pair()?;
+        let (short, cursor) = read_u32(&bytes, 0).map_err(|_| Error::Truncated)?;
+        let (kind, _) = read_u32(&bytes, cursor).map_err(|_| Error::Truncated)?;
+        let size = match short {
+            0 => {
+                if parent.depth != 0 || parent.end != self.length {
+                    return Err(Error::NestedEof);
+                }
+                parent.end - at
+            }
+            1 => {
+                if parent.end - at < 16 {
+                    return Err(Error::Truncated);
+                }
+                let large = self.word_pair()?;
+                read_u64(&large, 0).map_err(|_| Error::Truncated)?.0
+            }
+            _ => short as u64,
+        };
+        bounded(parent, at, kind, size, short == 1)
+    }
+
+    /// Find one movie anywhere in the file. Check the trailing siblings too.
+    #[unconfined]
+    #[never_panics]
+    pub fn movie(&mut self) -> Result<Span, Error> {
+        let root = self.root();
+        let mut movie = None;
+        let mut at = root.start;
+        while at < root.end {
+            let header = self.next(root, at)?;
+            if header.kind == MOOV {
+                if movie.is_some() {
+                    return Err(Error::DuplicateMovie);
+                }
+                movie = Some(header.body);
+            }
+            at = header.body.end;
+        }
+        movie.ok_or(Error::MissingMovie)
+    }
+}
