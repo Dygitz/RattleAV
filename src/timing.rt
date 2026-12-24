@@ -1,0 +1,186 @@
+//! Exact conversion between the movie, media and microsecond clocks.
+use crate::boxes::{self, Span, Walker};
+use crate::movie::{Movie, Track};
+use crate::reader::{read_u32, read_u64};
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    ZeroScale,
+    Overflow,
+    Io,
+    InvalidEdit,
+    UnsupportedEdit,
+}
+
+/// Round the rational value ticks * to / from to the nearest integer.
+/// Doubling numerator and denominator makes the half-tick bias exact,
+/// even when the original denominator is odd.
+#[total]
+fn rounded(ticks: u64, from: u32, to: u32) -> u128
+    requires { 0 < from }
+    ensures { result ≡ (2 * ticks * to + from) / (2 * from) }
+{
+    (2 * ticks as u128 * to as u128 + from as u128) / (2 * from as u128)
+}
+
+/// Convert to a count of media ticks, keeping the product wide until after division.
+#[total]
+pub fn rescale(ticks: u64, from: u32, to: u32) -> Result<u64, Error>
+    ensures {
+        elim result [
+          Ok n ↦ (0 < from) × (0 < to)
+                × (n ≡ (2 * ticks * to + from) / (2 * from))
+        | Err e ↦ ((e ≡ types.ZeroScale) × ((from ≡ 0) ⊎ (to ≡ 0)))
+                 ⊎ ((e ≡ types.Overflow) × (0 < from) × (0 < to)
+                   × (2 ^ 64 - 1 < (2 * ticks * to + from) / (2 * from)))
+        ]
+    }
+{
+    if from == 0 || to == 0 {
+        return Err(Error::ZeroScale);
+    }
+    let n = rounded(ticks, from, to);
+    if n > u64::MAX as u128 {
+        return Err(Error::Overflow);
+    }
+    Ok(n as u64)
+}
+
+/// The tick count and the same duration rounded to display precision.
+/// Keep microseconds wide, since a u64 second count may need up to 84 bits.
+#[derive(Clone, Copy)]
+pub struct Duration {
+    pub ticks: u64,
+    micros: u128,
+}
+
+impl Duration {
+    pub fn seconds(&self) -> String {
+        format!("{}.{:06}", self.micros / 1_000_000, self.micros % 1_000_000)
+    }
+}
+
+/// Time base 1 / timescale. An unknown duration still has a time base.
+#[derive(Clone, Copy)]
+pub struct Timeline {
+    pub timescale: u32,
+    pub duration: Option<Duration>,
+}
+
+impl Timeline {
+    pub fn time_base(&self) -> String {
+        format!("1/{}", self.timescale)
+    }
+}
+
+#[total]
+fn timeline(timescale: u32, ticks: Option<u64>) -> Result<Timeline, Error>
+    ensures {
+        elim result [
+          Ok t ↦ (0 < timescale) × (t.timescale ≡ timescale)
+                 × elim ticks [
+                     None ↦ t.duration ≡ None
+                   | Some n ↦ (d : _) × (t.duration ≡ Some d) × (d.ticks ≡ n)
+                             × (d.micros ≡ (2 * n * 1000000 + timescale) / (2 * timescale))
+                 ]
+        | Err e ↦ (timescale ≡ 0) × (e ≡ types.ZeroScale)
+        ]
+    }
+{
+    if timescale == 0 {
+        return Err(Error::ZeroScale);
+    }
+    let duration = match ticks {
+        None => None,
+        Some(n) => Some(Duration { ticks: n, micros: rounded(n, timescale, 1_000_000) }),
+    };
+    Ok(Timeline { timescale, duration })
+}
+
+const EDTS: u32 = 0x65647473;
+const ELST: u32 = 0x656c7374;
+
+#[total]
+fn box_error(error: boxes::Error) -> Error {
+    match error {
+        boxes::Error::Io => Error::Io,
+        _ => Error::InvalidEdit,
+    }
+}
+
+/// Return segment_duration in movie ticks. A signed media_time of -1 is
+/// allowed only for the leading empty edit. Nonnegative values select a
+/// starting sample and do not shorten the segment.
+#[unconfined]
+#[never_panics]
+fn entry(walker: &mut Walker, list: Span, offset: u64, wide: bool, empty: bool) -> Result<u64, Error> {
+    let mut data = [0u8; 20];
+    let bytes = if wide { 20 } else { 12 };
+    walker.read_at(list, offset, &mut data[..bytes]).map_err(box_error)?;
+    let (duration, valid_start, rate_at) = if wide {
+        let (duration, next) = read_u64(&data, 0).map_err(|_| Error::InvalidEdit)?;
+        let (start, end) = read_u64(&data, next).map_err(|_| Error::InvalidEdit)?;
+        (duration, if empty { start == u64::MAX } else { start < 1u64 << 63 }, end)
+    } else {
+        let (duration, next) = read_u32(&data, 0).map_err(|_| Error::InvalidEdit)?;
+        let (start, end) = read_u32(&data, next).map_err(|_| Error::InvalidEdit)?;
+        (duration as u64, if empty { start == u32::MAX } else { start < 1u32 << 31 }, end)
+    };
+    let (rate, _) = read_u32(&data, rate_at).map_err(|_| Error::InvalidEdit)?;
+    if !valid_start || rate != 0x0001_0000 {
+        return Err(Error::UnsupportedEdit);
+    }
+    Ok(duration)
+}
+
+#[unconfined]
+#[never_panics]
+fn edit_duration(walker: &mut Walker, edits: Span) -> Result<u64, Error> {
+    let list = walker.child(edits, ELST).map_err(box_error)?.ok_or(Error::InvalidEdit)?;
+    let mut head = [0u8; 8];
+    walker.read_at(list, 0, &mut head).map_err(box_error)?;
+    let (version_flags, next) = read_u32(&head, 0).map_err(|_| Error::InvalidEdit)?;
+    let (count, _) = read_u32(&head, next).map_err(|_| Error::InvalidEdit)?;
+    if version_flags & 0x00ff_ffff != 0 {
+        return Err(Error::InvalidEdit);
+    }
+    let wide = match version_flags >> 24 {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::UnsupportedEdit),
+    };
+    let width = if wide { 20u64 } else { 12u64 };
+    if list.start > list.end || list.end - list.start != 8 + count as u64 * width {
+        return Err(Error::InvalidEdit);
+    }
+    match count {
+        1 => entry(walker, list, 8, wide, false),
+        2 => {
+            entry(walker, list, 8, wide, true)?;
+            entry(walker, list, 8 + width, wide, false)
+        }
+        _ => Err(Error::UnsupportedEdit),
+    }
+}
+
+/// Use mvhd directly, independently of all tracks.
+#[total]
+pub fn movie(header: &Movie) -> Result<Timeline, Error> {
+    timeline(header.timescale, header.duration)
+}
+
+/// The edit list uses movie ticks. Only after rescaling to media ticks
+/// do we round the duration to microseconds. tkhd never supplies this value.
+#[unconfined]
+#[never_panics]
+pub fn stream(walker: &mut Walker, movie_scale: u32, track: &Track) -> Result<Timeline, Error> {
+    let edits = walker.child(track.trak, EDTS).map_err(box_error)?;
+    let ticks = match edits {
+        None => track.duration,
+        Some(body) => {
+            let segment = edit_duration(walker, body)?;
+            Some(rescale(segment, movie_scale, track.timescale)?)
+        }
+    };
+    timeline(track.timescale, ticks)
+}
