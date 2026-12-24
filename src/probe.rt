@@ -1,0 +1,143 @@
+//! Inspect an open local file. No command-line parsing, serialization or output here.
+use crate::{aac, avc, boxes, movie, sample, timing};
+use crate::boxes::Walker;
+use std::fs::File;
+
+#[derive(Clone, Copy)]
+pub enum Codec {
+    Audio(aac::Audio),
+    Video(avc::Video),
+}
+
+#[derive(Clone, Copy)]
+pub struct Stream {
+    pub id: u32,
+    pub timeline: timing::Timeline,
+    pub codec: Codec,
+}
+
+#[derive(Drop)]
+pub struct Report {
+    pub timeline: timing::Timeline,
+    pub streams: Vec<Stream>,
+}
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Io(&'static str),
+    Malformed(&'static str),
+    Unsupported(&'static str),
+}
+
+#[total]
+fn movie_error(error: movie::Error) -> Error {
+    use movie::Error as E;
+    match error {
+        E::Box(boxes::Error::Io) => Error::Io("cannot read box"),
+        E::Box(boxes::Error::MissingMovie) => Error::Malformed("missing movie box"),
+        E::Box(boxes::Error::Truncated) => Error::Malformed("truncated box"),
+        E::Box(_) => Error::Malformed("invalid box structure"),
+        E::MissingMedia => Error::Malformed("missing media data"),
+        E::MissingHeader(_) => Error::Malformed("missing required header"),
+        E::ShortHeader => Error::Malformed("incomplete header"),
+        E::NoTracks => Error::Malformed("movie has no tracks"),
+        E::ZeroId => Error::Malformed("zero track ID"),
+        E::DuplicateId => Error::Malformed("duplicate track ID"),
+        E::ZeroTimescale => Error::Malformed("zero timescale"),
+        E::UnsupportedVersion => Error::Unsupported("unknown header version"),
+        E::UnsupportedHandler => Error::Unsupported("track is neither video nor audio"),
+        E::Fragmented => Error::Unsupported("fragmented MP4"),
+    }
+}
+
+#[total]
+fn timing_error(error: timing::Error) -> Error {
+    match error {
+        timing::Error::Io => Error::Io("cannot read edit list"),
+        timing::Error::InvalidEdit => Error::Malformed("invalid edit list"),
+        timing::Error::ZeroScale => Error::Malformed("zero timescale"),
+        timing::Error::Overflow => Error::Unsupported("stream duration exceeds 64 bits"),
+        timing::Error::UnsupportedEdit => Error::Unsupported("unsupported edit list"),
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn codec(walker: &mut Walker, track: &movie::Track) -> Result<Codec, Error> {
+    let entry = sample::read(walker, track).map_err(|e| match e {
+        sample::Error::Io => Error::Io("cannot read sample description"),
+        sample::Error::Malformed => Error::Malformed("invalid sample description"),
+        sample::Error::Unsupported => Error::Unsupported("unsupported sample description or data reference"),
+    })?;
+    match entry.tag {
+        sample::AVC1 => {
+            let video = avc::read(walker, entry.config).map_err(|e| match e {
+                avc::Error::Io => Error::Io("cannot read AVC configuration"),
+                avc::Error::Malformed => Error::Malformed("invalid AVC configuration"),
+                avc::Error::Unsupported => Error::Unsupported("unsupported AVC configuration"),
+            })?;
+            Ok(Codec::Video(video))
+        }
+        sample::MP4A => {
+            let audio = aac::read(walker, entry.config).map_err(|e| match e {
+                aac::Error::Io => Error::Io("cannot read AAC configuration"),
+                aac::Error::Malformed => Error::Malformed("invalid AAC configuration"),
+                aac::Error::Unsupported => Error::Unsupported("unsupported AAC configuration"),
+            })?;
+            Ok(Codec::Audio(audio))
+        }
+        _ => Err(Error::Unsupported("unknown sample entry")),
+    }
+}
+
+/// Keep valid unknown leading boxes. If the first header is impossible,
+/// distinguish a damaged MP4 header from an unrelated file format.
+#[unconfined]
+#[never_panics]
+fn check_format(walker: &mut Walker) -> Result<(), Error> {
+    let root = walker.root();
+    if root.end < 8 {
+        return Err(Error::Malformed("incomplete box header"));
+    }
+    let mut head = [0u8; 8];
+    walker.read_at(root, 0, &mut head).map_err(|_| Error::Io("cannot read file header"))?;
+    let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    let kind = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+    if size > 1 && (size < 8 || size as u64 > root.end) {
+        match kind {
+            // ftyp, moov, mdat, free, skip, wide, uuid, moof, styp
+            0x66747970 | 0x6d6f6f76 | 0x6d646174 | 0x66726565 | 0x736b6970 |
+            0x77696465 | 0x75756964 | 0x6d6f6f66 | 0x73747970 =>
+                return Err(Error::Malformed("invalid first box size")),
+            _ => return Err(Error::Unsupported("unrecognized file format")),
+        }
+    }
+    Ok(())
+}
+
+/// Read every track before returning, even if a caller only wants the count.
+#[unconfined]
+pub fn read(file: File) -> Result<Report, Error> {
+    let info = file.metadata().map_err(|_| Error::Io("cannot inspect file"))?;
+    if !info.is_file() {
+        return Err(Error::Unsupported("expected a seekable local file"));
+    }
+    let mut walker = Walker::new(file).map_err(|_| Error::Io("cannot determine file size"))?;
+    inspect(&mut walker)
+}
+
+/// Inspect a borrowed walker. The caller retains ownership of the file.
+#[unconfined]
+#[never_panics]
+pub fn inspect(walker: &mut Walker) -> Result<Report, Error> {
+    check_format(walker)?;
+    let header = movie::read(walker).map_err(movie_error)?;
+    let timeline = timing::movie(&header).map_err(timing_error)?;
+    let mut streams = Vec::new();
+    for track in &header.tracks {
+        let codec = codec(walker, track)?;
+        let time = timing::stream(walker, header.timescale, track).map_err(timing_error)?;
+        streams.push(Stream { id: track.id, timeline: time, codec });
+    }
+    Ok(Report { timeline, streams })
+}

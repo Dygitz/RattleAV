@@ -50,6 +50,19 @@ one track does not establish that the movie reader returned every track.
 | [AAC](../src/aac.rt) · `skip`, `descriptor`, `frequency`, `config`, `decoder`, `read` | A descriptor advances past a 2–5 byte header and divides the remaining parent into a bounded body and suffix. Successful audio has a positive 24-bit frequency and one or two channels. The read counter grows by at most 36 per `read`. | Supply an `esds` payload including its version and flags. [AAC tests](../tests/aac/check.py) check frequency lookup, descriptor tags, packed fields and unsupported extensions. |
 | [Timing](../src/timing.rt) · `rounded`, `rescale`, `timeline` | `rounded` requires a positive source rate. `rescale` checks both rates, the [ties-up integer formula](timing.md) and the error conditions for zero rates or an out-of-range result. `timeline` preserves the time base and optional tick count and proves microsecond rounding. | [Timing tests](../tests/timing/check.py) check the choice of duration source, edit parsing and formatted strings. The source is declared metadata, which can disagree with packet timing. |
 
+## From an open file to JSON
+
+[`probe::read`](../src/probe.rt) collects codec and timing data for every
+track before returning a report. The verifier checks `#[never_panics]` for
+`probe::inspect`, which borrows the walker. That guarantee does not extend
+to opening and closing the file. The [CLI](../src/main.rt) serializes that
+report with the [JSON writer](../src/json.rt). The executable goes through
+the same theorem and verdict steps as the parser suites. No contract proves
+the complete selection of fields, correct JSON encoding, error classification,
+or equality with ffprobe. The [CLI tests](../tests/cli.py) check examples,
+including a bad second track under a format-only request. Both the typed
+report and the serialized output grow with the number of streams.
+
 ## File I/O and resource limits
 
 `Walker::new` takes a file length from the operating system. Use a stable,
@@ -77,7 +90,7 @@ It does not measure physical disk traffic or time.
 
 ## Failure checks
 
-The synthetic suites run on every proof build. Outcomes here are library
+The synthetic suites run during full verification. Outcomes here are library
 results reported by the test drivers, independent of CLI diagnostic formatting.
 
 | Suite and case | Condition | Expected outcome |
