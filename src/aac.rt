@@ -1,0 +1,237 @@
+//! AAC-LC metadata from the esds payload of an mp4a entry.
+use crate::boxes::{self, Span, Walker};
+
+#[derive(Clone, Copy)]
+pub struct Audio {
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Malformed,
+    Unsupported,
+    Io,
+}
+
+#[total]
+fn error(e: boxes::Error) -> Error {
+    match e {
+        boxes::Error::Io => Error::Io,
+        _ => Error::Malformed,
+    }
+}
+
+/// A descriptor body and the siblings that follow it, within the same parent.
+#[derive(Clone, Copy)]
+struct Descriptor {
+    tag: u8,
+    body: Span,
+    rest: Span,
+}
+
+#[total]
+fn skip(parent: Span, n: u64) -> Result<Span, Error>
+    ensures {
+        (s : _) → result ≡ Ok s →
+        (s.start ≡ parent.start + n) × (s.start ≤ s.end) × (s.end ≡ parent.end)
+    }
+{
+    if parent.start > parent.end || n > parent.end - parent.start {
+        return Err(Error::Malformed);
+    }
+    Ok(Span { start: parent.start + n, ..parent })
+}
+
+/// One tag followed by one to four base-128 groups, most significant first.
+/// FFmpeg commonly uses four groups even for very small descriptors.
+#[unconfined]
+#[never_panics]
+fn descriptor(walker: &mut Walker, parent: Span) -> Result<Descriptor, Error>
+    ensures { walker.new.read ≤ walker.old.read + 5 }
+    ensures {
+        (d : _) → result ≡ Ok d →
+        (parent.start + 2 ≤ d.body.start) × (d.body.start ≤ parent.start + 5)
+        × (d.body.start ≤ d.body.end) × (d.body.end ≤ d.body.start + 268435455)
+        × (d.body.end ≡ d.rest.start) × (d.rest.start ≤ d.rest.end)
+        × (d.rest.end ≡ parent.end)
+    }
+{
+    if parent.start > parent.end || parent.end - parent.start < 2 {
+        return Err(Error::Malformed);
+    }
+    // Read a single bounded window, even for a four-byte length.
+    let mut header = [0u8; 5];
+    let remaining = parent.end - parent.start;
+    let count = if remaining < 5 { remaining as usize } else { 5 };
+    walker.read_at(parent, 0, &mut header[..count]).map_err(error)?;
+    let mut size = 0u64;
+    for at in 1..count {
+        let group = header[at];
+        // Only 21 bits may precede the final seven-bit group.
+        if size >= 1 << 21 {
+            return Err(Error::Malformed);
+        }
+        size = size * 128 + (group % 128) as u64;
+        if group < 128 {
+            let payload = skip(parent, at as u64 + 1)?;
+            let rest = skip(payload, size)?;
+            let body = Span { end: rest.start, ..payload };
+            return Ok(Descriptor { tag: header[0], body, rest });
+        }
+    }
+    Err(Error::Malformed)
+}
+
+/// ISO/IEC 14496-3 sampling frequencies. Indices 13 and 14 are reserved, and
+/// index 15 carries an explicit frequency in the following 24 bits.
+#[total]
+fn frequency(index: u8) -> Result<u32, Error>
+    ensures { (rate : _) → result ≡ Ok rate → (0 < rate) × (rate ≤ 96000) }
+{
+    match index {
+        0 => Ok(96000),
+        1 => Ok(88200),
+        2 => Ok(64000),
+        3 => Ok(48000),
+        4 => Ok(44100),
+        5 => Ok(32000),
+        6 => Ok(24000),
+        7 => Ok(22050),
+        8 => Ok(16000),
+        9 => Ok(12000),
+        10 => Ok(11025),
+        11 => Ok(8000),
+        12 => Ok(7350),
+        _ => Err(Error::Malformed),
+    }
+}
+
+/// The indexed and explicit forms both end on a byte boundary after the
+/// three GA flags. Read channelConfiguration from that final byte.
+#[total]
+fn config(data: &[u8]) -> Result<Audio, Error>
+    ensures {
+        (a : _) → result ≡ Ok a →
+        (0 < a.sample_rate) × (a.sample_rate < 16777216)
+        × ((a.channels ≡ 1) ⊎ (a.channels ≡ 2))
+    }
+{
+    if data.len() < 2 || data[0] >> 3 == 0 {
+        return Err(Error::Malformed);
+    }
+    if data[0] >> 3 != 2 {
+        return Err(Error::Unsupported);
+    }
+    let index = (data[0] & 7) << 1 | (data[1] >> 7);
+    let (sample_rate, last) = if index == 15 {
+        if data.len() < 5 {
+            return Err(Error::Malformed);
+        }
+        let bits = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+        ((bits >> 7) & 0x00ff_ffff, 4usize)
+    } else {
+        (frequency(index)?, 1usize)
+    };
+    if sample_rate == 0 {
+        return Err(Error::Malformed);
+    }
+    let flags = data[last];
+    let channels = (flags >> 3) & 15;
+    // frameLengthFlag changes the frame length, but neither reported field.
+    // Reject dependencies on a core coder, extensionFlag and program configs.
+    if (channels != 1 && channels != 2) || flags & 3 != 0 {
+        return Err(Error::Unsupported);
+    }
+    let tail = &data[last + 1..];
+    // FFmpeg writes syncExtensionType 0x2b7, AOT 5, sbrPresentFlag 0
+    // followed by seven padding bits. Never report the LC core of HE-AAC.
+    if !tail.is_empty() && tail != &[0x56, 0xe5, 0] {
+        return Err(Error::Unsupported);
+    }
+    Ok(Audio { sample_rate, channels })
+}
+
+const ES: u8 = 3;
+const DECODER_CONFIG: u8 = 4;
+const DECODER_SPECIFIC: u8 = 5;
+const SL_CONFIG: u8 = 6;
+
+#[unconfined]
+#[never_panics]
+fn decoder(walker: &mut Walker, body: Span) -> Result<Audio, Error>
+    ensures { walker.new.read ≤ walker.old.read + 15 }
+    ensures {
+        (a : _) → result ≡ Ok a →
+        (0 < a.sample_rate) × (a.sample_rate < 16777216)
+        × ((a.channels ≡ 1) ⊎ (a.channels ≡ 2))
+    }
+{
+    // objectTypeIndication, stream flags, buffer size and the two bit rates.
+    let children = skip(body, 13)?;
+    let mut fields = [0u8; 2];
+    walker.read_at(body, 0, &mut fields).map_err(error)?;
+    if fields[0] != 0x40 || fields[1] != 0x15 {
+        return Err(Error::Unsupported);
+    }
+    let asc = descriptor(walker, children)?;
+    if asc.tag != DECODER_SPECIFIC {
+        return Err(Error::Malformed);
+    }
+    if asc.rest.start != asc.rest.end {
+        return Err(Error::Unsupported);
+    }
+    // At most a five-byte explicit configuration and a three-byte sync extension.
+    let len = asc.body.end - asc.body.start;
+    if len > 8 {
+        return Err(Error::Unsupported);
+    }
+    let mut data = [0u8; 8];
+    walker.read_at(asc.body, 0, &mut data[..len as usize]).map_err(error)?;
+    config(&data[..len as usize])
+}
+
+/// Accept a local elementary stream with an optional MP4 SLConfigDescriptor.
+#[unconfined]
+#[never_panics]
+pub fn read(walker: &mut Walker, esds: Span) -> Result<Audio, Error>
+    ensures { walker.new.read ≤ walker.old.read + 36 }
+    ensures {
+        (a : _) → result ≡ Ok a →
+        (0 < a.sample_rate) × (a.sample_rate < 16777216)
+        × ((a.channels ≡ 1) ⊎ (a.channels ≡ 2))
+    }
+{
+    let mut version_flags = [0u8; 4];
+    walker.read_at(esds, 0, &mut version_flags).map_err(error)?;
+    if u32::from_be_bytes(version_flags) != 0 {
+        return Err(Error::Unsupported);
+    }
+    let es = descriptor(walker, skip(esds, 4)?)?;
+    if es.tag != ES || es.rest.start != es.rest.end {
+        return Err(Error::Malformed);
+    }
+    // ES_ID is followed by dependency, URL, OCR flags and a five-bit priority.
+    let mut flags = [0u8; 1];
+    walker.read_at(es.body, 2, &mut flags).map_err(error)?;
+    if flags[0] & 0xc0 != 0 {
+        return Err(Error::Unsupported);
+    }
+    let width = if flags[0] & 0x20 != 0 { 5 } else { 3 };
+    let dec = descriptor(walker, skip(es.body, width)?)?;
+    if dec.tag != DECODER_CONFIG {
+        return Err(Error::Malformed);
+    }
+    if dec.rest.start != dec.rest.end {
+        let sl = descriptor(walker, dec.rest)?;
+        if sl.tag != SL_CONFIG || sl.rest.start != sl.rest.end || sl.body.end - sl.body.start != 1 {
+            return Err(Error::Unsupported);
+        }
+        let mut predefined = [0u8; 1];
+        walker.read_at(sl.body, 0, &mut predefined).map_err(error)?;
+        if predefined[0] != 2 {
+            return Err(Error::Unsupported);
+        }
+    }
+    decoder(walker, dec.body)
+}
