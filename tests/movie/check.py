@@ -101,6 +101,16 @@ def synthetic(exe, folder):
         ("no-media", box(b"moov", mvhd + v), "MissingMedia"),
         ("no-tracks", movie(), "NoTracks"),
         ("duplicate-id", movie(a, v, track(4)), "DuplicateId"),
+        # Changing header width or handler must not reset the set of track IDs.
+        ("duplicate-across-versions",
+         movie(track(max32), a, track(max32, b"soun", version=1, scale=48000)), "DuplicateId"),
+        ("late-zero-clock", movie(v, skip, track(4, b"soun", version=1, scale=0)), "ZeroTimescale"),
+        ("conflicting-handlers", movie(a, with_media(mdhd + handler + hdlr(b"soun"))),
+         "Box(DuplicateChild)"),
+        # The same 32 one-bits have different meanings in v0 and v1 durations.
+        ("mixed-sentinels", movie(track(1, duration=max32), track(2, version=1, duration=max32)),
+         ok("1 1986618469 21956 Some(1000) 90000 None",
+            "2 1986618469 21956 Some(1000) 90000 Some(4294967295)")),
         ("zero-id", movie(v, track(0)), "ZeroId"),
         ("movie-scale", movie(v, scale=0), "ZeroTimescale"),
         ("media-scale", movie(track(1, scale=0)), "ZeroTimescale"),

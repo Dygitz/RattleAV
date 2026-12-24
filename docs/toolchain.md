@@ -24,6 +24,9 @@ RATTLE_ARCHIVE="$HOME/Downloads/stdlib.tar.zst" bash scripts/verify-smoke.sh
 
 ## What passes
 
+The [parser proof map](proof-coverage.md) lists the contracts checked by
+this command, the tests for each module and the assumptions about file I/O.
+
 [The example](../smoke/main.rt) adds the widths of the size and type fields
 at the beginning of an MP4 box. Its AnTT postcondition requires the returned
 value to equal eight. [The proof file](../smoke/proofs/Lib.antt) selects the
