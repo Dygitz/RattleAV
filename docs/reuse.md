@@ -2,7 +2,7 @@
 
 **Build the v0.1 MP4 reader independently.** The [first demo](../ROADMAP.md) needs an H.264 track and an AAC track in one local file, even when the movie header follows the media. The closest rattle2 initialization reader explicitly rejects a second track. Its fragment reader already expects track settings from the caller. Neither can answer the first question rattleprobe asks, “Which tracks are in this file?”
 
-For a later experiment, start with `rbsp` and the SPS reader in `kodecs_h264` if the licensing questions below are resolved. Keep Rust comparison tools outside the runtime. No code, proofs, dependencies or media are imported by this audit. The RattleAV license remains open.
+For a later experiment, start with `rbsp` and the SPS reader in `kodecs_h264` if the licensing questions below are resolved. Keep Rust comparison tools outside the runtime. No code, proofs, dependencies or media are imported by this audit. RattleAV later adopted the [MIT license](../LICENSE) for its own work. See the [preview notes](preview.md#distribution-and-notices) for the build and test tools.
 
 ## Sources reviewed
 
