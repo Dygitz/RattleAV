@@ -17,3 +17,13 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/verify-smoke.sh
+      - name: Test comparison diagnostics
+        run: python3 -B fixtures/test_compare.py
+      - name: Install FFmpeg for reference tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Compare the verified CLI with ffprobe
+        run: |
+          python3 -B fixtures/generate.py --local
+          python3 -B fixtures/compare.py build/rattleprobe
