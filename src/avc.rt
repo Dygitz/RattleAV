@@ -1,0 +1,471 @@
+//! AVCDecoderConfigurationRecord and 8-bit 4:2:0 H.264 sequence parameter sets.
+use crate::boxes::{self, Span, Walker};
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Io,
+    Malformed,
+    Unsupported,
+}
+
+#[derive(Clone, Copy)]
+pub enum Profile {
+    Baseline,
+    ConstrainedBaseline,
+    Main,
+    High,
+}
+
+impl Profile {
+    #[total]
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::Baseline => "Baseline",
+            Profile::ConstrainedBaseline => "Constrained Baseline",
+            Profile::Main => "Main",
+            Profile::High => "High",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Video {
+    pub profile: Profile,
+    pub level: u8,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// For 4:2:0, two samples per crop unit along either axis. On the vertical
+/// axis of a field-capable sequence, both map units and crop units double.
+#[total]
+fn dimension(last: u32, before: u32, after: u32, double: bool) -> Result<u32, Error>
+    ensures {
+        (pixels : _) → result ≡ Ok pixels →
+        (0 < pixels) × (pixels ≤ 4294967295)
+        × (double ≡ false → pixels + 2 * (before + after) ≡ 16 * (last + 1))
+        × (double ≡ true → pixels + 4 * (before + after) ≡ 32 * (last + 1))
+    }
+{
+    let coded = 16 * (last as u64 + 1);
+    let crop = 2 * (before as u64 + after as u64);
+    if crop >= coded {
+        return Err(Error::Malformed);
+    }
+    let pixels = if double { 2 * (coded - crop) } else { coded - crop };
+    if pixels > u32::MAX as u64 {
+        return Err(Error::Unsupported);
+    }
+    Ok(pixels as u32)
+}
+
+/// Remove emulation prevention bytes. Reject unescaped start codes and
+/// dangling or unnecessary 00 00 03 sequences before looking at any syntax.
+#[never_panics]
+fn unescape(data: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut rbsp = Vec::new();
+    let mut zeros = 0u8;
+    let mut escaped = false;
+    for &byte in data {
+        if escaped && byte > 3 {
+            return Err(Error::Malformed);
+        }
+        escaped = false;
+        if zeros == 2 {
+            if byte < 3 {
+                return Err(Error::Malformed);
+            }
+            if byte == 3 {
+                escaped = true;
+                zeros = 0;
+                continue;
+            }
+        }
+        zeros = if byte == 0 { zeros.saturating_add(1) } else { 0 };
+        rbsp.push(byte);
+    }
+    if escaped {
+        return Err(Error::Malformed);
+    }
+    Ok(rbsp)
+}
+
+#[derive(Drop)]
+struct Bits<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl Bits<'_> {
+    #[never_panics]
+    fn bit(&mut self) -> Result<bool, Error> {
+        let byte = *self.bytes.get(self.pos / 8).ok_or(Error::Malformed)?;
+        let value = byte & (0x80u8 >> (self.pos % 8));
+        self.pos = self.pos.checked_add(1).ok_or(Error::Malformed)?;
+        Ok(value != 0)
+    }
+
+    #[never_panics]
+    fn bits(&mut self, n: u8) -> Result<u32, Error> {
+        if n > 32 {
+            return Err(Error::Malformed);
+        }
+        let mut value = 0u32;
+        for _ in 0..n {
+            value = value.wrapping_shl(1) | if self.bit()? { 1 } else { 0 };
+        }
+        Ok(value)
+    }
+
+    /// Unsigned Exp-Golomb. Callers skipping signed syntax consume the
+    /// same codeword, with no need to map its value to a signed number.
+    #[never_panics]
+    fn ue(&mut self) -> Result<u32, Error> {
+        let mut n = 0u8;
+        while !self.bit()? {
+            if n >= 31 {
+                return Err(Error::Malformed);
+            }
+            n += 1;
+        }
+        let base = 1u32.checked_shl(n as u32).ok_or(Error::Malformed)?;
+        let tail = self.bits(n)?;
+        (base | tail).checked_sub(1).ok_or(Error::Malformed)
+    }
+
+    #[never_panics]
+    fn limited(&mut self, max: u32) -> Result<u32, Error> {
+        let n = self.ue()?;
+        if n > max {
+            return Err(Error::Malformed);
+        }
+        Ok(n)
+    }
+
+    /// Scaling values themselves are irrelevant here. nextScale == 0 ends
+    /// the sequence of signed delta codes for this list.
+    #[never_panics]
+    fn scaling(&mut self, length: u8) -> Result<(), Error> {
+        let mut next = 8u32;
+        for _ in 0..length {
+            let code = self.ue()?;
+            if code > 256 || code == 255 {
+                return Err(Error::Malformed);
+            }
+            let delta = if code % 2 == 0 { 256 - code / 2 } else { (code + 1) / 2 };
+            next = next.wrapping_add(delta) % 256;
+            if next == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn high(&mut self) -> Result<(), Error> {
+        if self.ue()? != 1 || self.ue()? != 0 || self.ue()? != 0 {
+            return Err(Error::Unsupported);
+        }
+        self.bit()?; // qpprime_y_zero_transform_bypass_flag
+        if self.bit()? {
+            self.matrices(8)?;
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn matrices(&mut self, count: u8) -> Result<(), Error> {
+        for i in 0..count {
+            if self.bit()? {
+                self.scaling(if i < 6 { 16 } else { 64 })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn order(&mut self) -> Result<(), Error> {
+        self.limited(12)?; // log2_max_frame_num_minus4
+        match self.ue()? {
+            0 => { self.limited(12)?; }
+            1 => {
+                self.bit()?;
+                self.ue()?;
+                self.ue()?;
+                let cycle = self.limited(255)?;
+                for _ in 0..cycle {
+                    self.ue()?;
+                }
+            }
+            2 => {}
+            _ => return Err(Error::Malformed),
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn hrd(&mut self) -> Result<(), Error> {
+        let count = self.limited(31)?;
+        self.bits(8)?;
+        for _ in 0..=count {
+            self.ue()?;
+            self.ue()?;
+            self.bit()?;
+        }
+        self.bits(20)?;
+        Ok(())
+    }
+
+    /// Consume optional video usability information so a short SPS cannot
+    /// masquerade as a complete one merely by reaching the crop offsets.
+    #[never_panics]
+    fn vui(&mut self) -> Result<(), Error> {
+        if self.bit()? && self.bits(8)? == 255 {
+            self.bits(32)?; // extended sample aspect ratio
+        }
+        if self.bit()? {
+            self.bit()?; // overscan
+        }
+        if self.bit()? {
+            self.bits(4)?;
+            if self.bit()? {
+                self.bits(24)?; // colour description
+            }
+        }
+        if self.bit()? {
+            self.ue()?;
+            self.ue()?; // chroma locations
+        }
+        if self.bit()? {
+            self.bits(32)?;
+            self.bits(32)?;
+            self.bit()?; // timing
+        }
+        let nal = self.bit()?;
+        if nal {
+            self.hrd()?;
+        }
+        let vcl = self.bit()?;
+        if vcl {
+            self.hrd()?;
+        }
+        if nal || vcl {
+            self.bit()?;
+        }
+        self.bit()?; // pic_struct_present_flag
+        if self.bit()? {
+            self.bit()?;
+            for _ in 0..6u8 {
+                self.ue()?; // bitstream restrictions
+            }
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn groups(&mut self, last: u32) -> Result<(), Error> {
+        match self.ue()? {
+            0 => {
+                for _ in 0..=last {
+                    self.ue()?;
+                }
+            }
+            1 => {}
+            2 => {
+                for _ in 0..last {
+                    self.ue()?;
+                    self.ue()?;
+                }
+            }
+            3 | 4 | 5 => {
+                self.bit()?;
+                self.ue()?;
+            }
+            6 => {
+                // These IDs are fixed-width. Skip the run without iterating
+                // over an untrusted count. Subsequent fields must still fit.
+                let width = if last == 1 { 1 } else if last <= 3 { 2 } else { 3 };
+                let last_unit = self.ue()? as usize;
+                let skip = last_unit.checked_add(1).and_then(|n| n.checked_mul(width))
+                    .ok_or(Error::Malformed)?;
+                self.pos = self.pos.checked_add(skip).ok_or(Error::Malformed)?;
+            }
+            _ => return Err(Error::Malformed),
+        }
+        Ok(())
+    }
+
+    /// Consume each PPS through its stop bit. Only the referenced sequence
+    /// and the syntax needed to find the end matter to a metadata probe.
+    #[never_panics]
+    fn picture(&mut self, sequence_id: u32) -> Result<(), Error> {
+        self.limited(255)?;
+        if self.ue()? != sequence_id {
+            return Err(Error::Malformed);
+        }
+        self.bits(2)?;
+        let last = self.limited(7)?;
+        if last != 0 {
+            self.groups(last)?;
+        }
+        self.limited(31)?;
+        self.limited(31)?;
+        self.bits(3)?;
+        self.ue()?;
+        self.ue()?;
+        self.ue()?;
+        self.bits(3)?;
+        // A lone stop bit and alignment padding mean no PPS extension.
+        let mut rest = Bits { bytes: self.bytes, pos: self.pos };
+        if rest.trailing().is_ok() {
+            return Ok(());
+        }
+        let large = self.bit()?;
+        if self.bit()? {
+            self.matrices(if large { 8 } else { 6 })?;
+        }
+        self.ue()?;
+        self.trailing()
+    }
+
+    #[never_panics]
+    fn trailing(&mut self) -> Result<(), Error> {
+        if !self.bit()? {
+            return Err(Error::Malformed);
+        }
+        while self.pos % 8 != 0 {
+            if self.bit()? {
+                return Err(Error::Malformed);
+            }
+        }
+        if self.pos / 8 != self.bytes.len() {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
+}
+
+#[never_panics]
+fn sequence(rbsp: &[u8], header: &[u8; 6]) -> Result<(Video, u32), Error>
+    ensures {
+        (pair : _) → result ≡ Ok pair → (0 < pair.0.width) × (0 < pair.0.height)
+    }
+{
+    if rbsp.len() < 3 || rbsp[0] != header[1] || rbsp[1] != header[2]
+        || rbsp[2] != header[3] || rbsp[1] & 3 != 0 {
+        return Err(Error::Malformed);
+    }
+    let profile = match rbsp[0] {
+        66 => if rbsp[1] & 0x40 != 0 { Profile::ConstrainedBaseline } else { Profile::Baseline },
+        77 => Profile::Main,
+        100 => Profile::High,
+        _ => return Err(Error::Unsupported),
+    };
+    let mut bits = Bits { bytes: &rbsp[3..], pos: 0 };
+    let id = bits.limited(31)?;
+    if rbsp[0] == 100 {
+        bits.high()?;
+    }
+    bits.order()?;
+    bits.ue()?; // max_num_ref_frames
+    bits.bit()?; // gaps_in_frame_num_value_allowed_flag
+    let columns = bits.ue()?;
+    let rows = bits.ue()?;
+    let fields = !bits.bit()?;
+    if fields {
+        bits.bit()?; // mb_adaptive_frame_field_flag
+    }
+    bits.bit()?; // direct_8x8_inference_flag
+    let (left, right, top, bottom) = if bits.bit()? {
+        (bits.ue()?, bits.ue()?, bits.ue()?, bits.ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let width = dimension(columns, left, right, false)?;
+    let height = dimension(rows, top, bottom, fields)?;
+    if bits.bit()? {
+        bits.vui()?;
+    }
+    bits.trailing()?;
+    Ok((Video { profile, level: rbsp[2], width, height }, id))
+}
+
+/// Every fetch uses the original avcC body as its bound. Each parameter set
+/// is independently length-prefixed by a u16, regardless of the sample format.
+#[unconfined]
+#[never_panics]
+fn take(walker: &mut Walker, config: Span, at: &mut u64, bytes: &mut [u8]) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt → (at.new ≡ at.old + length bytes.old) × (config.start + at.new ≤ config.end)
+    }
+{
+    walker.read_at(config, *at, bytes).map_err(|e| match e {
+        boxes::Error::Io => Error::Io,
+        _ => Error::Malformed,
+    })?;
+    *at += bytes.len() as u64;
+    Ok(())
+}
+
+#[unconfined]
+#[never_panics]
+fn parameter(walker: &mut Walker, config: Span, at: &mut u64, kind: u8) -> Result<Vec<u8>, Error> {
+    let mut prefix = [0u8; 2];
+    take(walker, config, at, &mut prefix)?;
+    let size = u16::from_be_bytes(prefix) as usize;
+    if size < 2 {
+        return Err(Error::Malformed);
+    }
+    let mut nal = vec![0u8; size];
+    take(walker, config, at, &mut nal)?;
+    if nal[0] & 0x80 != 0 || nal[0] & 0x60 == 0 || nal[0] & 31 != kind {
+        return Err(Error::Malformed);
+    }
+    unescape(&nal[1..])
+}
+
+#[unconfined]
+#[never_panics]
+pub fn read(walker: &mut Walker, config: Span) -> Result<Video, Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (0 < v.width) × (v.width ≤ 4294967295) × (0 < v.height) × (v.height ≤ 4294967295)
+    }
+{
+    let mut at = 0u64;
+    let mut header = [0u8; 6];
+    take(walker, config, &mut at, &mut header)?;
+    if header[0] != 1 || header[4] & 0xfc != 0xfc || header[4] & 3 == 2
+        || header[5] & 0xe0 != 0xe0 || header[5] & 31 == 0 {
+        return Err(Error::Malformed);
+    }
+    if header[5] & 31 != 1 {
+        return Err(Error::Unsupported);
+    }
+    let sps = parameter(walker, config, &mut at, 7)?;
+    let (video, id) = sequence(&sps, &header)?;
+    let mut count = [0u8; 1];
+    take(walker, config, &mut at, &mut count)?;
+    if count[0] == 0 {
+        return Err(Error::Malformed);
+    }
+    for _ in 0..count[0] {
+        let pps = parameter(walker, config, &mut at, 8)?;
+        let mut bits = Bits { bytes: &pps, pos: 0 };
+        bits.picture(id)?;
+    }
+    if config.start.checked_add(at) != Some(config.end) {
+        if header[1] != 100 {
+            return Err(Error::Malformed);
+        }
+        let mut extra = [0u8; 4];
+        take(walker, config, &mut at, &mut extra)?;
+        if extra[0] != 0xfd || extra[1] != 0xf8 || extra[2] != 0xf8 || extra[3] != 0 {
+            return Err(Error::Unsupported);
+        }
+        if config.start.checked_add(at) != Some(config.end) {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(video)
+}
