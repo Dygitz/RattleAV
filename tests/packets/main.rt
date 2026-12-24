@@ -1,0 +1,42 @@
+//! Emit track ID, DTS, PTS, duration, sync bit, file offset and size.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod index;
+mod timing;
+mod packets;
+
+use std::fs::File;
+use boxes::Walker;
+
+#[unconfined]
+fn inspect(walker: &mut Walker, scale: u32, track: &movie::Track) -> Result<(), packets::Error> {
+    let mut packets = packets::read(walker, scale, track)?;
+    while let Some(packet) = packets.next(walker)? {
+        let key = if packet.sync { 1 } else { 0 };
+        println!("{} {} {} {} {} {} {}", track.id, packet.dts, packet.pts, packet.duration,
+                 key, packet.sample.offset, packet.sample.size);
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let path = std::env::args().nth(1).unwrap();
+    let mut walker = Walker::new(File::open(path).unwrap()).unwrap();
+    let movie = match movie::read(&mut walker) {
+        Ok(header) => header,
+        Err(e) => {
+            eprintln!("Movie({:?})", e);
+            return 1;
+        }
+    };
+    for track in &movie.tracks {
+        if let Err(e) = inspect(&mut walker, movie.timescale, track) {
+            eprintln!("{:?}", e);
+            return 1;
+        }
+    }
+    0
+}

@@ -76,6 +76,9 @@ python3 -B fixtures/compare.py build/rattleprobe
 
 The [index suite](index.md) compares each sample position and size with
 ffprobe. Its temporary 64-bit offset case needs sparse file support.
+The [packet suite](packets.md) also generates short movies with reordered
+frames, variable frame durations, AAC priming and negative composition
+offsets. It compares all timing fields with the associated byte ranges.
 
 Finally the script verifies and links [rattleprobe](../src/main.rt).
 [CLI tests](../tests/cli.py) invoke this executable with an empty `PATH`.
