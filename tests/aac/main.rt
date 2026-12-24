@@ -1,0 +1,30 @@
+//! Check each audio configuration in stream order with the real MP4 readers.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod aac;
+
+use boxes::Walker;
+use std::fs::File;
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(file) = File::open(path) else { return 3 };
+    let Ok(mut walker) = Walker::new(file) else { return 3 };
+    let Ok(movie) = movie::read(&mut walker) else { return 4 };
+    for track in &movie.tracks {
+        let Ok(d) = sample::read(&mut walker, track) else { return 4 };
+        if d.tag == sample::MP4A {
+            match aac::read(&mut walker, d.config) {
+                Ok(audio) => println!("LC {} {}", audio.sample_rate, audio.channels),
+                Err(error) => {
+                    println!("{:?}", error);
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}
