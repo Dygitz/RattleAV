@@ -1,0 +1,57 @@
+//! Test-only adapter. A final "wide" requests co64 on small files too.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod index;
+mod timing;
+mod packets;
+mod probe;
+mod aac;
+mod avc;
+mod writer;
+
+use boxes::Walker;
+use std::fs::File;
+use writer::Error;
+
+#[unconfined]
+fn copy(input: &str, output: &str, wide: bool) -> Result<(), Error> {
+    let file = File::open(input).map_err(|_| Error::Io)?;
+    let mut walker = Walker::new(file).map_err(|_| Error::Io)?;
+    let plan = writer::plan(&mut walker, wide)?;
+    let mut destination = File::create_new(output).map_err(|_| Error::Io)?;
+    writer::write(&mut walker, &plan, &mut destination)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    assert!(matches!(writer::media_size(48, 8), Ok(16)));
+    assert!(matches!(writer::media_size(4294967344, 8), Ok(4294967312)));
+    assert!(writer::media_size(47, 0).is_err());
+    assert!(writer::media_size(i64::MAX as u64, 1).is_err());
+    assert!(writer::place(i64::MAX as u64, 1, 1).is_err());
+    assert!(writer::place(48, u64::MAX, 1).is_err());
+    assert!(writer::place(48, 10, 0).is_err());
+    let mut args = std::env::args();
+    let _ = args.next();
+    let Some(input) = args.next() else { return 2 };
+    let Some(output) = args.next() else { return 2 };
+    let wide = match args.next() {
+        None => false,
+        Some(s) => {
+            if s.as_str() != "wide" || args.next().is_some() { return 2; }
+            true
+        }
+    };
+    match copy(input.as_str(), output.as_str(), wide) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{:?}", e);
+            match e {
+                Error::Io => 3,
+                _ => 1,
+            }
+        }
+    }
+}

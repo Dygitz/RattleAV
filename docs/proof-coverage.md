@@ -69,6 +69,16 @@ offset. [Live tests](../tests/packets/reference.py) compare the resulting
 packet sequence with ffprobe, including byte positions and sync flags.
 The proofs do not establish which durations the file should declare.
 
+## Planning and writing an MP4
+
+The [writer](writer.md) validates each track before opening an output.
+[`place`](../src/writer.rt) checks source and destination bounds and the
+exclusive end of each sample. `box_size` checks the length of a metadata
+box, and `media_size` relates the extended media box length to the start
+of the movie and bounds the complete output length. The [writer tests](../tests/writer/check.py)
+walk the emitted tables independently and compare each addressed sample
+with its source. They also reopen ordinary and wide offsets with ffprobe.
+
 ## From an open file to JSON
 
 [`probe::read`](../src/probe.rt) collects codec and timing data for every
