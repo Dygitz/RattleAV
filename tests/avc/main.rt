@@ -1,0 +1,30 @@
+//! Print the inspected SPS fields for each avc1 track.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod avc;
+
+use boxes::Walker;
+use std::fs::File;
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(file) = File::open(path) else { return 3 };
+    let Ok(mut walker) = Walker::new(file) else { return 3 };
+    let Ok(movie) = movie::read(&mut walker) else { return 4 };
+    for track in &movie.tracks {
+        let Ok(desc) = sample::read(&mut walker, track) else { return 5 };
+        if desc.tag == sample::AVC1 {
+            match avc::read(&mut walker, desc.config) {
+                Ok(v) => println!("{} {} {} {}", v.width, v.height, v.level, v.profile.name()),
+                Err(e) => {
+                    println!("{:?}", e);
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}
