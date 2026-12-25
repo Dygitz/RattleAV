@@ -46,8 +46,8 @@ build/rattleav -i fragmented.mp4 -c copy -f hls presentation
 ```
 
 Open `presentation/index.m3u8` in an HLS player. The [packager](docs/hls.md)
-accepts one H.264 video track with a new IDR picture at each fragment
-boundary. It copies the existing fragments without starting a server.
+accepts one H.264 track with optional AAC-LC audio and requires an IDR picture at each fragment
+boundary. Audio and video endpoints must stay within one AAC frame at every boundary. It copies the existing fragments without starting a server.
 
 ## Convert FLAC to WAV
 

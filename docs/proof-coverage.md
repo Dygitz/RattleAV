@@ -59,8 +59,10 @@ do not establish that different runs have disjoint payloads.
 
 The [HLS planner](hls.md) proves contiguous sample positions and clocks
 within each successful step, the difference of rounded endpoints and the
-whole-second ceiling. [Playback tests](../tests/test_hls.py) check the
-playlist, directory publication and independent segment decoding.
+whole-second ceiling. With AAC-LC audio, `synchronized` bounds the difference
+between track endpoints by 1,024 audio ticks at each boundary. [Playback tests](../tests/test_hls.py) check the
+playlist, directory publication, independent video segment decoding and
+multiplexed playlist pixels and PCM. AAC decoder independence is unverified.
 The slice prefix checks assume the remaining H.264 syntax is valid.
 
 ## WebM
