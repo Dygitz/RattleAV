@@ -1,99 +1,116 @@
 # RattleAV roadmap
 
-Use [rattleprobe](docs/preview.md) to inspect a local MP4 and [rattleav](docs/copy.md) to copy its tracks without re-encoding. Try the [two-track example](README.md#try-it) or [check a round trip](docs/roundtrip.md). [Milestones](https://github.com/Dygitz/RattleAV/milestones) track progress with no fixed release dates.
+The v1.0 goal is a checked MP4-to-MP4 transcode on a documented subset of
+H.264 and AAC. A user should be able to select a video, resize it and write
+a new MP4 with synchronized audio, using RattleAV alone. Each release below
+has an observable result. [GitHub milestones](https://github.com/Dygitz/RattleAV/milestones)
+track completion. These are targets without fixed dates.
 
-## Where to start
+## Available today
 
-The [shared layouts](docs/layout.md) support [PCM WAV](docs/wav.md),
-[truecolor PNG](docs/png.md), [2× downscaling](docs/scale.md) and
-[FLAC to WAV conversion](docs/flac.md).
+Build the [two commands](README.md#try-it) on x86-64 Linux. Inspect MP4
+or [WebM](docs/webm.md) metadata, [copy MP4 tracks](docs/copy.md),
+[package fragmented video](docs/hls.md) or [convert supported FLAC](docs/flac.md).
+The [intra decoder](docs/intra.md) and [encoder](docs/encoder.md) handle
+individual pictures. See the [proof map](docs/proof-coverage.md) for the
+boundary between verified properties and reference tests.
 
-Use the [fragmented MP4 reader](docs/fragments.md) to inspect packet ranges
-or [rattleprobe](docs/webm.md) to inspect WebM tracks. The
-[H.264 experiment](docs/intra.md) decodes one intra picture.
-Try [local HLS packaging](docs/hls.md) on fragmented H.264 or compare the
-[two intra encoding modes](docs/encoder.md#measurements).
+## Release plan
 
-## [v0.1 · Inspect MP4 files](https://github.com/Dygitz/RattleAV/milestone/1)
+| Target | Result | Issues |
+| --- | --- | --- |
+| [v0.4 · Edit MP4 and package synchronized HLS](https://github.com/Dygitz/RattleAV/milestone/5) | Select tracks, trim on keyframes, join compatible MP4 clips and package synchronized H.264 and AAC as local HLS. Check packet identity and clocks at every boundary. | 4 |
+| [v0.5 · Decode H.264 Baseline video](https://github.com/Dygitz/RattleAV/milestone/6) | Decode a documented progressive 8-bit 4:2:0 Baseline subset from MP4. Compare complete I and P frame sequences with an independent decoder. | 5 |
+| [v0.6 · Decode AAC and synchronize playback](https://github.com/Dygitz/RattleAV/milestone/7) | Decode mono and stereo AAC-LC to PCM. Align audio and video on a shared timeline with explicit priming, padding and drift checks. | 4 |
+| [v0.7 · Crop, resize and convert video frames](https://github.com/Dygitz/RattleAV/milestone/8) | Process decoded frames with checked layouts, chroma alignment, deterministic scaling and explicit color conversion. Compare optimized paths with scalar references. | 4 |
+| [v0.8 · Encode continuous H.264 video](https://github.com/Dygitz/RattleAV/milestone/9) | Extend the intra encoder to timed sequences with motion prediction, rate control and decoder agreement. Publish reproducible quality, speed and memory measurements. | 4 |
+| [v0.9 · Transcode MP4 end to end](https://github.com/Dygitz/RattleAV/milestone/10) | Connect demuxing, decoding, filtering, H.264 encoding and MP4 writing. Preserve compatible AAC or encode supported PCM to AAC-LC and validate synchronized output. | 4 |
+| [v1.0 · Verify, harden and distribute RattleAV](https://github.com/Dygitz/RattleAV/milestone/11) | Ship a reproducible release of the supported MP4 pipeline. Document proof boundaries, interoperability, performance, platform support and failure behavior. | 4 |
 
-Ship rattleprobe for local, unencrypted MP4 files. Compare a documented set of JSON fields with ffprobe, check parser contracts, and publish reproducible benchmarks.
+The tables below list direct dependencies. Independent rows can proceed in
+parallel. For each change, include a reproducible positive case, a rejection
+case and a statement of what the contracts establish. Compare with an
+independent implementation wherever the output has a standard representation.
+Decoder comparisons cover the tested inputs. Track proof obligations for
+other inputs separately.
+
+## [v0.4 · Edit MP4 and package synchronized HLS](https://github.com/Dygitz/RattleAV/milestone/5)
 
 | Issue | Work | Depends on |
 | --- | --- | --- |
-| [#1](https://github.com/Dygitz/RattleAV/issues/1) | Define the rattleprobe v0.1 compatibility contract | Ready |
-| [#2](https://github.com/Dygitz/RattleAV/issues/2) | Pin a Rattle toolchain and run a proof in CI | Ready |
-| [#3](https://github.com/Dygitz/RattleAV/issues/3) | Audit reuse options for rattle2 and upstream Rust libraries | Ready |
-| [#4](https://github.com/Dygitz/RattleAV/issues/4) | Generate a small, reproducible MP4 fixture set | [#1](https://github.com/Dygitz/RattleAV/issues/1) |
-| [#5](https://github.com/Dygitz/RattleAV/issues/5) | Prove bounds and progress for a byte reader | [#2](https://github.com/Dygitz/RattleAV/issues/2) |
-| [#6](https://github.com/Dygitz/RattleAV/issues/6) | Walk MP4 boxes without loading media payloads | [#5](https://github.com/Dygitz/RattleAV/issues/5) |
-| [#7](https://github.com/Dygitz/RattleAV/issues/7) | Read movie metadata and enumerate every track | [#1](https://github.com/Dygitz/RattleAV/issues/1), [#6](https://github.com/Dygitz/RattleAV/issues/6) |
-| [#8](https://github.com/Dygitz/RattleAV/issues/8) | Parse sample descriptions and identify supported codecs | [#7](https://github.com/Dygitz/RattleAV/issues/7) |
-| [#9](https://github.com/Dygitz/RattleAV/issues/9) | Extract H.264 profile, level and displayed dimensions | [#8](https://github.com/Dygitz/RattleAV/issues/8) |
-| [#10](https://github.com/Dygitz/RattleAV/issues/10) | Report AAC sample rate and channel count | [#8](https://github.com/Dygitz/RattleAV/issues/8) |
-| [#11](https://github.com/Dygitz/RattleAV/issues/11) | Compute durations and time bases with exact arithmetic | [#7](https://github.com/Dygitz/RattleAV/issues/7) |
-| [#12](https://github.com/Dygitz/RattleAV/issues/12) | Expose the rattleprobe CLI and deterministic JSON output | [#1](https://github.com/Dygitz/RattleAV/issues/1), [#9](https://github.com/Dygitz/RattleAV/issues/9), [#10](https://github.com/Dygitz/RattleAV/issues/10), [#11](https://github.com/Dygitz/RattleAV/issues/11) |
-| [#13](https://github.com/Dygitz/RattleAV/issues/13) | Compare rattleprobe output with ffprobe in CI | [#4](https://github.com/Dygitz/RattleAV/issues/4), [#12](https://github.com/Dygitz/RattleAV/issues/12) |
-| [#14](https://github.com/Dygitz/RattleAV/issues/14) | Document proof coverage and exercise parser failure paths | [#5](https://github.com/Dygitz/RattleAV/issues/5), [#6](https://github.com/Dygitz/RattleAV/issues/6), [#7](https://github.com/Dygitz/RattleAV/issues/7), [#8](https://github.com/Dygitz/RattleAV/issues/8), [#9](https://github.com/Dygitz/RattleAV/issues/9), [#10](https://github.com/Dygitz/RattleAV/issues/10), [#11](https://github.com/Dygitz/RattleAV/issues/11) |
-| [#15](https://github.com/Dygitz/RattleAV/issues/15) | Benchmark MP4 inspection against ffprobe | [#13](https://github.com/Dygitz/RattleAV/issues/13) |
-| [#16](https://github.com/Dygitz/RattleAV/issues/16) | Prepare the v0.1 rattleprobe preview | [#3](https://github.com/Dygitz/RattleAV/issues/3), [#13](https://github.com/Dygitz/RattleAV/issues/13), [#14](https://github.com/Dygitz/RattleAV/issues/14), [#15](https://github.com/Dygitz/RattleAV/issues/15) |
+| [#63](https://github.com/Dygitz/RattleAV/issues/63) | Select MP4 tracks by stream index during stream copy | [#20](https://github.com/Dygitz/RattleAV/issues/20), [#21](https://github.com/Dygitz/RattleAV/issues/21) |
+| [#64](https://github.com/Dygitz/RattleAV/issues/64) | Package synchronized H.264 and AAC-LC fragments as local HLS | [#27](https://github.com/Dygitz/RattleAV/issues/27), [#30](https://github.com/Dygitz/RattleAV/issues/30) |
+| [#65](https://github.com/Dygitz/RattleAV/issues/65) | Trim an AVC MP4 at exact keyframe boundaries without re-encoding | [#18](https://github.com/Dygitz/RattleAV/issues/18), [#19](https://github.com/Dygitz/RattleAV/issues/19), [#20](https://github.com/Dygitz/RattleAV/issues/20) |
+| [#66](https://github.com/Dygitz/RattleAV/issues/66) | Concatenate two compatible AVC MP4 clips without re-encoding | [#65](https://github.com/Dygitz/RattleAV/issues/65) |
 
-A reviewer can reproduce the preview from a clean checkout, compare its JSON against ffprobe and trace each proof claim to a checked contract.
-
-## [v0.2 · Remux MP4 without re-encoding](https://github.com/Dygitz/RattleAV/milestone/2)
-
-Map samples to byte ranges and timestamps, copy supported tracks into a new MP4, and check that payloads, ordering and timing survive the round trip.
+## [v0.5 · Decode H.264 Baseline video](https://github.com/Dygitz/RattleAV/milestone/6)
 
 | Issue | Work | Depends on |
 | --- | --- | --- |
-| [#17](https://github.com/Dygitz/RattleAV/issues/17) | Index ordinary MP4 samples by file offset and size | [#7](https://github.com/Dygitz/RattleAV/issues/7), [#8](https://github.com/Dygitz/RattleAV/issues/8) |
-| [#18](https://github.com/Dygitz/RattleAV/issues/18) | Recover sample timing and sync flags | [#11](https://github.com/Dygitz/RattleAV/issues/11), [#17](https://github.com/Dygitz/RattleAV/issues/17) |
-| [#19](https://github.com/Dygitz/RattleAV/issues/19) | Write a deterministic MP4 from indexed tracks | [#17](https://github.com/Dygitz/RattleAV/issues/17), [#18](https://github.com/Dygitz/RattleAV/issues/18) |
-| [#20](https://github.com/Dygitz/RattleAV/issues/20) | Implement rattleav stream copy for supported MP4 files | [#19](https://github.com/Dygitz/RattleAV/issues/19) |
-| [#21](https://github.com/Dygitz/RattleAV/issues/21) | Verify sample preservation across an MP4 round trip | [#20](https://github.com/Dygitz/RattleAV/issues/20) |
+| [#67](https://github.com/Dygitz/RattleAV/issues/67) | Read AVC access units from MP4 and define the Baseline subset | [#18](https://github.com/Dygitz/RattleAV/issues/18), [#29](https://github.com/Dygitz/RattleAV/issues/29) |
+| [#68](https://github.com/Dygitz/RattleAV/issues/68) | Decode CAVLC residuals and inverse transforms for 4:2:0 | [#29](https://github.com/Dygitz/RattleAV/issues/29) |
+| [#69](https://github.com/Dygitz/RattleAV/issues/69) | Reconstruct complete progressive intra pictures | [#67](https://github.com/Dygitz/RattleAV/issues/67), [#68](https://github.com/Dygitz/RattleAV/issues/68) |
+| [#70](https://github.com/Dygitz/RattleAV/issues/70) | Decode predictive pictures and manage reference frames | [#69](https://github.com/Dygitz/RattleAV/issues/69) |
+| [#71](https://github.com/Dygitz/RattleAV/issues/71) | Expose MP4 to raw YUV decoding and publish a compatibility matrix | [#70](https://github.com/Dygitz/RattleAV/issues/70), [#63](https://github.com/Dygitz/RattleAV/issues/63) |
 
-A second reader can recover the same compressed samples, in the same order, with equivalent presentation times after stream copy.
-
-## [v0.3 · Decode and transform media](https://github.com/Dygitz/RattleAV/milestone/3)
-
-Build the first audio and image pipelines with PCM, lossless formats and a reference pixel scaler. Compare optimized implementations with simple reference functions.
+## [v0.6 · Decode AAC and synchronize playback](https://github.com/Dygitz/RattleAV/milestone/7)
 
 | Issue | Work | Depends on |
 | --- | --- | --- |
-| [#22](https://github.com/Dygitz/RattleAV/issues/22) | Define audio buffers and image planes with checked layouts | [#5](https://github.com/Dygitz/RattleAV/issues/5) |
-| [#23](https://github.com/Dygitz/RattleAV/issues/23) | Read and write 16-bit PCM WAV files | [#22](https://github.com/Dygitz/RattleAV/issues/22) |
-| [#24](https://github.com/Dygitz/RattleAV/issues/24) | Decode an explicit subset of lossless PNG images | [#22](https://github.com/Dygitz/RattleAV/issues/22) |
-| [#25](https://github.com/Dygitz/RattleAV/issues/25) | Build a reference scaler and compare a vectorized implementation | [#22](https://github.com/Dygitz/RattleAV/issues/22) |
-| [#26](https://github.com/Dygitz/RattleAV/issues/26) | Decode a lossless FLAC subset to PCM | [#23](https://github.com/Dygitz/RattleAV/issues/23) |
+| [#72](https://github.com/Dygitz/RattleAV/issues/72) | Read bounded AAC-LC access units and spectral coefficients | [#10](https://github.com/Dygitz/RattleAV/issues/10), [#18](https://github.com/Dygitz/RattleAV/issues/18) |
+| [#73](https://github.com/Dygitz/RattleAV/issues/73) | Reconstruct AAC-LC samples and overlap successive windows | [#72](https://github.com/Dygitz/RattleAV/issues/72), [#22](https://github.com/Dygitz/RattleAV/issues/22) |
+| [#74](https://github.com/Dygitz/RattleAV/issues/74) | Extract AAC tracks to gapless PCM WAV | [#73](https://github.com/Dygitz/RattleAV/issues/73), [#63](https://github.com/Dygitz/RattleAV/issues/63), [#23](https://github.com/Dygitz/RattleAV/issues/23) |
+| [#75](https://github.com/Dygitz/RattleAV/issues/75) | Synchronize decoded audio and video on a shared timeline | [#71](https://github.com/Dygitz/RattleAV/issues/71), [#74](https://github.com/Dygitz/RattleAV/issues/74), [#64](https://github.com/Dygitz/RattleAV/issues/64) |
 
-Reference outputs match for the supported lossless formats. The scaler documents its rounding rule and shows where the optimized path matches the reference.
-
-## [Future · Video codecs and streaming](https://github.com/Dygitz/RattleAV/milestone/4)
-
-Explore H.264 decoding, fragmented MP4, WebM, streaming and encoding. Each experiment should define a supported subset and publish its limits before broader adoption.
+## [v0.7 · Crop, resize and convert video frames](https://github.com/Dygitz/RattleAV/milestone/8)
 
 | Issue | Work | Depends on |
 | --- | --- | --- |
-| [#27](https://github.com/Dygitz/RattleAV/issues/27) | Read fragmented MP4 across initialization and media segments | [#3](https://github.com/Dygitz/RattleAV/issues/3), [#17](https://github.com/Dygitz/RattleAV/issues/17), [#18](https://github.com/Dygitz/RattleAV/issues/18) |
-| [#28](https://github.com/Dygitz/RattleAV/issues/28) | Prototype WebM inspection with a bounded EBML reader | [#5](https://github.com/Dygitz/RattleAV/issues/5), [#12](https://github.com/Dygitz/RattleAV/issues/12) |
-| [#29](https://github.com/Dygitz/RattleAV/issues/29) | Decode one H.264 intra frame against a reference | [#9](https://github.com/Dygitz/RattleAV/issues/9), [#22](https://github.com/Dygitz/RattleAV/issues/22) |
-| [#30](https://github.com/Dygitz/RattleAV/issues/30) | Package fragmented MP4 as a local HLS presentation | [#27](https://github.com/Dygitz/RattleAV/issues/27) |
-| [#31](https://github.com/Dygitz/RattleAV/issues/31) | Evaluate a first encoder and measure rate, quality and speed | [#25](https://github.com/Dygitz/RattleAV/issues/25), [#29](https://github.com/Dygitz/RattleAV/issues/29) |
+| [#76](https://github.com/Dygitz/RattleAV/issues/76) | Crop planar YUV frames with verified chroma alignment | [#22](https://github.com/Dygitz/RattleAV/issues/22), [#67](https://github.com/Dygitz/RattleAV/issues/67) |
+| [#77](https://github.com/Dygitz/RattleAV/issues/77) | Scale all three YUV planes to arbitrary supported sizes | [#25](https://github.com/Dygitz/RattleAV/issues/25), [#76](https://github.com/Dygitz/RattleAV/issues/76) |
+| [#78](https://github.com/Dygitz/RattleAV/issues/78) | Convert between YUV420 and RGB with explicit color metadata | [#22](https://github.com/Dygitz/RattleAV/issues/22) |
+| [#79](https://github.com/Dygitz/RattleAV/issues/79) | Connect crop, scale and color conversion to the decode path | [#76](https://github.com/Dygitz/RattleAV/issues/76), [#77](https://github.com/Dygitz/RattleAV/issues/77), [#78](https://github.com/Dygitz/RattleAV/issues/78), [#71](https://github.com/Dygitz/RattleAV/issues/71) |
 
-## Next steps
+## [v0.8 · Encode continuous H.264 video](https://github.com/Dygitz/RattleAV/milestone/9)
 
-Prioritize synchronized audio and video for local HLS. Choose boundaries
-on video IDRs and check AAC priming, the final short packet and clock
-drift against the original packet timeline. Keep the current video-only
-path as a regression case.
+| Issue | Work | Depends on |
+| --- | --- | --- |
+| [#80](https://github.com/Dygitz/RattleAV/issues/80) | Evaluate directional intra prediction and prove reconstructed edge agreement | [#31](https://github.com/Dygitz/RattleAV/issues/31), [#29](https://github.com/Dygitz/RattleAV/issues/29) |
+| [#81](https://github.com/Dygitz/RattleAV/issues/81) | Encode quantized residuals with a verified transform and CAVLC | [#80](https://github.com/Dygitz/RattleAV/issues/80), [#68](https://github.com/Dygitz/RattleAV/issues/68) |
+| [#82](https://github.com/Dygitz/RattleAV/issues/82) | Encode timed IDR and P pictures with bounded motion search | [#81](https://github.com/Dygitz/RattleAV/issues/81), [#70](https://github.com/Dygitz/RattleAV/issues/70) |
+| [#83](https://github.com/Dygitz/RattleAV/issues/83) | Control encoder bitrate and validate continuous H.264 output | [#82](https://github.com/Dygitz/RattleAV/issues/82) |
 
-For encoding, [measure directional prediction](docs/encoder.md#decision-and-next-steps)
-before extending residual coding. Prove that both sides use the same
-reconstructed edges. Keep motion prediction and continuous streams outside
-the experiment until the intra path has a measured rate and quality tradeoff
-on textured inputs.
+## [v0.9 · Transcode MP4 end to end](https://github.com/Dygitz/RattleAV/milestone/10)
+
+| Issue | Work | Depends on |
+| --- | --- | --- |
+| [#84](https://github.com/Dygitz/RattleAV/issues/84) | Encode a supported mono and stereo AAC-LC subset | [#73](https://github.com/Dygitz/RattleAV/issues/73), [#74](https://github.com/Dygitz/RattleAV/issues/74) |
+| [#85](https://github.com/Dygitz/RattleAV/issues/85) | Mux newly encoded H.264 and timed AAC packets into MP4 | [#19](https://github.com/Dygitz/RattleAV/issues/19), [#83](https://github.com/Dygitz/RattleAV/issues/83), [#75](https://github.com/Dygitz/RattleAV/issues/75) |
+| [#86](https://github.com/Dygitz/RattleAV/issues/86) | Connect the MP4 transcoding pipeline in rattleav | [#85](https://github.com/Dygitz/RattleAV/issues/85), [#79](https://github.com/Dygitz/RattleAV/issues/79), [#84](https://github.com/Dygitz/RattleAV/issues/84) |
+| [#87](https://github.com/Dygitz/RattleAV/issues/87) | Verify transcoded output against independent readers and decoders | [#86](https://github.com/Dygitz/RattleAV/issues/86) |
+
+## [v1.0 · Verify, harden and distribute RattleAV](https://github.com/Dygitz/RattleAV/milestone/11)
+
+| Issue | Work | Depends on |
+| --- | --- | --- |
+| [#88](https://github.com/Dygitz/RattleAV/issues/88) | Audit and compose the supported transcoder’s correctness claims | [#87](https://github.com/Dygitz/RattleAV/issues/87) |
+| [#89](https://github.com/Dygitz/RattleAV/issues/89) | Harden malformed-input handling and bound resource use | [#86](https://github.com/Dygitz/RattleAV/issues/86) |
+| [#90](https://github.com/Dygitz/RattleAV/issues/90) | Prepare reproducible builds, distribution and platform checks | [#86](https://github.com/Dygitz/RattleAV/issues/86), [#16](https://github.com/Dygitz/RattleAV/issues/16) |
+| [#91](https://github.com/Dygitz/RattleAV/issues/91) | Qualify the v1.0 MP4 pipeline and publish release evidence | [#88](https://github.com/Dygitz/RattleAV/issues/88), [#89](https://github.com/Dygitz/RattleAV/issues/89), [#90](https://github.com/Dygitz/RattleAV/issues/90) |
+
+## Completed foundations
+
+| Milestone | Delivered | Issues |
+| --- | --- | --- |
+| [v0.1](https://github.com/Dygitz/RattleAV/milestone/1) | [MP4 inspection and JSON compatibility](docs/preview.md), toolchain, fixtures and benchmarks | [#1](https://github.com/Dygitz/RattleAV/issues/1)–[#16](https://github.com/Dygitz/RattleAV/issues/16) |
+| [v0.2](https://github.com/Dygitz/RattleAV/milestone/2) | MP4 sample indexing, timing, writing and [stream copy preservation](docs/roundtrip.md) | [#17](https://github.com/Dygitz/RattleAV/issues/17)–[#21](https://github.com/Dygitz/RattleAV/issues/21) |
+| [v0.3](https://github.com/Dygitz/RattleAV/milestone/3) | [Layouts](docs/layout.md), WAV, PNG, FLAC and [2× scaling](docs/scale.md) | [#22](https://github.com/Dygitz/RattleAV/issues/22)–[#26](https://github.com/Dygitz/RattleAV/issues/26) |
+| [Codec and streaming experiments](https://github.com/Dygitz/RattleAV/milestone/4) | [Fragmented MP4](docs/fragments.md), WebM, local HLS and [intra coding measurements](docs/encoder.md#measurements) | [#27](https://github.com/Dygitz/RattleAV/issues/27)–[#31](https://github.com/Dygitz/RattleAV/issues/31) |
 
 ## Reporting results
 
-For every supported operation, link the specification and list the assumptions, tested inputs and unsupported cases. A proof that a sample fits in the file does not establish that its timestamp is correct. Record these as separate claims.
-
-Use the [ffprobe documentation](https://ffmpeg.org/ffprobe.html) for command behavior and independent readers for interoperability. Include thread counts, build flags, cache conditions and matching output checks when reporting timings. For lossy encoders, compare speed at comparable quality and bitrate.
+Record the toolchain revision, fixtures, commands, assumptions and known
+limitations. State which calculations and compositions are machine-checked
+and name any trusted interfaces. Check compressed sample identity for copy
+operations. For lossy processing, compare quality, rate and speed on the
+same inputs and report CPU, memory, thread count and cache conditions.
