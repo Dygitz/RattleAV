@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use List, length, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌
+from native.List use get_elem?, get_or, get_or-set_same, get_or-set-ne, set
+from std.Logic use ◌≢◌
+from std.Path use sym, ◌∙◌
+
+-- Only completed rows and the already painted columns in the current
+-- macroblock row agree. Unvisited samples in the two buffers may differ.
+abbrev Earlier : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Earlier enc dec stride x y side =
+    (u v : ℕ) → u < stride → v < y + side → (y ≤ v → u < x) →
+    get_elem? enc (v * stride + u) ≡ get_elem? dec (v * stride + u)
+
+-- These are the exact two indices in the postcondition of intra::edge.
+-- The implications are independent, including at either picture boundary.
+pub neighbors : (enc dec : List ℕ) (stride x y side i : ℕ) →
+    Earlier enc dec stride x y side → x + side ≤ stride → i < side →
+    (0 < y → get_elem? enc ((y - 1) * stride + (x + i)) ≡ get_elem? dec ((y - 1) * stride + (x + i)))
+    × (0 < x → get_elem? enc ((y + i) * stride + (x - 1)) ≡ get_elem? dec ((y + i) * stride + (x - 1)))
+neighbors enc dec stride x y side i agree fits inside =
+    ((λ top. agree (x + i) (y - 1) (omega (fits, inside)) (omega top)
+                   (λ impossible. omega (top, impossible))),
+     (λ left. agree (x - 1) (y + i) (omega (fits, left)) (omega inside) (λ _. omega left)))
+
+-- One shared reconstruction write establishes agreement at its index
+-- and leaves every other previously agreed sample unchanged.
+pub paint : (enc dec : List ℕ) (k value : ℕ) →
+    k < length enc → k < length dec →
+    (get_or (set enc k value) k 0 ≡ get_or (set dec k value) k 0)
+    × ((j : ℕ) → k ≢ j → get_or enc j 0 ≡ get_or dec j 0 →
+       get_or (set enc k value) j 0 ≡ get_or (set dec k value) j 0)
+paint enc dec k value a b =
+    (get_or-set_same enc k value 0 a ∙ sym (get_or-set_same dec k value 0 b),
+     λ j ne prior. get_or-set-ne enc k j value 0 ne ∙ prior ∙ sym (get_or-set-ne dec k j value 0 ne))

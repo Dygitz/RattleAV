@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 
+import directional
 from frames import corpus
 from syntax import frame
 
@@ -55,6 +56,7 @@ def reference(data, w, h, adaptive):
 
 def cases():
     yield from corpus()
+    yield from directional.stripes()
     # Both ties and one-unit perturbations of the residual sum.
     for base in (123, 133):
         for delta in (-1, 0, 1):
@@ -100,6 +102,20 @@ def run(exe, root, local):
             if mode == "pcm" and actual != data:
                 raise AssertionError((name, mode, "lossless mismatch"))
             if max(abs(a - b) for a, b in zip(data, actual)) > 8:
+                raise AssertionError((name, mode, "sample error"))
+            count += 1
+        for mode, cap in (("stats", 8), ("exact-stats", 0)):
+            result = subprocess.run([exe, source, str(w), str(h), mode, "2"],
+                                    check=True, timeout=10, capture_output=True)
+            expected, recon, costs = directional.reference(data, w, h, cap)
+            stats = [list(map(int, row.split())) for row in result.stderr.splitlines()]
+            if stats != costs or result.stdout != expected:
+                raise AssertionError((name, mode, "mode search or coding mismatch", stats, costs))
+            path.write_bytes(result.stdout)
+            actual = subprocess.check_output([exe, "--decode", path], timeout=10)
+            if actual != recon or (local and actual != decode(result.stdout)):
+                raise AssertionError((name, mode, "directional reconstruction differs"))
+            if max(abs(a-b) for a, b in zip(data, actual)) > cap:
                 raise AssertionError((name, mode, "sample error"))
             count += 1
     for w, h, size in [(0, 16, 0), (16, 17, 408), (8, 16, 192), (144, 16, 3456),

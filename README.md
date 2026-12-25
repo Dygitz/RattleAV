@@ -214,9 +214,9 @@ in a small Constrained Baseline subset. `intra::decode` returns 8-bit Y, Cb
 and Cr planes at 4:2:0 sampling for pictures up to 128 × 128 pixels.
 
 The [experimental intra encoder](docs/encoder.md) accepts one such picture
-with dimensions divisible by 16. It can store every sample exactly or
-try DC prediction with a maximum error of eight sample values.
-See the [size, quality and CPU measurements](docs/encoder.md#measurements)
+with dimensions divisible by 16. It can try DC, horizontal and vertical
+prediction with exact reconstruction or an eight-unit error limit,
+falling back to literal samples. See the [mode comparisons](docs/encoder.md#directional-measurements)
 before choosing a mode. The Annex B experiment and intra encoder are library APIs.
 
 The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
