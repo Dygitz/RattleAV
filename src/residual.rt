@@ -226,6 +226,73 @@ fn emit_ac(b: &mut Bits, plane: &Plane, counts: &mut [u8], stride: usize, origin
     Ok(())
 }
 
+// Unvisited positions are zero. In a P slice, skipped and explicit
+// motion blocks have no coefficients. PCM neighbors use 16 in every grid.
+#[derive(Clone, Copy)]
+pub(crate) struct Contexts {
+    yn: [u8; 1024],
+    bn: [u8; 256],
+    rn: [u8; 256],
+}
+
+pub(crate) const EMPTY: Contexts = Contexts {
+    yn: [0; 1024], bn: [0; 256], rn: [0; 256],
+};
+
+#[never_panics]
+pub(crate) fn mark_pcm(counts: &mut Contexts, width: usize, col: usize, row: usize)
+    -> Result<(), Error> {
+    if width > 128 || col >= 8 || row >= 8 { return Err(Error::Malformed); }
+    for j in 0..4 {
+        for i in 0..4 {
+            let k = (row*4+j)*(width/4) + col*4+i;
+            *counts.yn.get_mut(k).ok_or(Error::Malformed)? = 16;
+        }
+    }
+    for j in 0..2 {
+        for i in 0..2 {
+            let k = (row*2+j)*(width/8) + col*2+i;
+            *counts.bn.get_mut(k).ok_or(Error::Malformed)? = 16;
+            *counts.rn.get_mut(k).ok_or(Error::Malformed)? = 16;
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+pub(crate) fn block(b: &mut Bits, recon: &mut [u8], counts: &mut Contexts, width: usize,
+                    col: usize, row: usize, qp: u8, predicted: bool) -> Result<(), Error> {
+    if width > 128 || col >= 8 || row >= 8 || recon.len() > 24576 || recon.len()%3 != 0 {
+        return Err(Error::Malformed);
+    }
+    let n = recon.len()/3*2;
+    let (y, chroma) = recon.split_at_mut(n);
+    let (cb, cr) = chroma.split_at_mut(n/4);
+    let qc = transform::chroma_qp(qp, 0).map_err(range)?;
+    let type_offset = if predicted { 5u8 } else { 0 };
+    let (x, z) = (16*col, 16*row);
+    let mode = choose(y, width, x, z)?;
+    let a = plane(y, width, x, z, true, mode, qp)?;
+    let u = plane(cb, width/2, x/2, z/2, false, 0, qc)?;
+    let v = plane(cr, width/2, x/2, z/2, false, 0, qc)?;
+    let code = if u.any_ac || v.any_ac { 2 } else if u.any_dc || v.any_dc { 1 } else { 0 };
+    b.ue(type_offset + 1 + mode + 4*code + if a.any_ac { 12 } else { 0 });
+    b.ue(0); b.ue(0); // chroma DC prediction, unchanged QP
+    let y0 = 4*row*(width/4) + 4*col;
+    let c0 = 2*row*(width/8) + 2*col;
+    putvlc::write(b, &a.dc, 16, context(&counts.yn, width/4, y0)?)?;
+    if a.any_ac { emit_ac(b, &a, &mut counts.yn, width/4, y0, true)?; }
+    if code != 0 {
+        putvlc::write(b, &u.dc, 4, 0)?;
+        putvlc::write(b, &v.dc, 4, 0)?;
+        if code == 2 {
+            emit_ac(b, &u, &mut counts.bn, width/8, c0, false)?;
+            emit_ac(b, &v, &mut counts.rn, width/8, c0, false)?;
+        }
+    }
+    Ok(())
+}
+
 /// Encode one reference IDR. The second result is the exact decoder-side
 /// reconstruction for use as a reference in a following P picture.
 #[never_panics]
@@ -247,43 +314,20 @@ pub fn idr(input: &[u8], width: usize, height: usize, qp: u8, idr_id: u8)
     if input.len() != n + n/2 { return Err(Error::Malformed); }
     let cols = width/16;
     let rows = height/16;
-    let qc = transform::chroma_qp(qp, 0).map_err(range)?;
     let mut out = Vec::new();
     encoder::headers_qp(&mut out, cols as u8, rows as u8, qp);
     let mut b = Bits::new();
     b.ue(0); b.ue(7); b.ue(0); b.bits(0, 4);
     b.ue(idr_id); b.bits(0, 2); b.ue(0); b.ue(1);
     let mut recon = input.to_vec();
-    let (y, chroma) = recon.split_at_mut(n);
-    let (cb, cr) = chroma.split_at_mut(n/4);
-    let mut yn = [0u8; 1024];
-    let mut bn = [0u8; 256];
-    let mut rn = [0u8; 256];
+    let mut counts = EMPTY;
     for row in 0..rows {
         for col in 0..cols {
-            let (x, z) = (16*col, 16*row);
-            let mode = choose(y, width, x, z)?;
-            let a = plane(y, width, x, z, true, mode, qp)?;
-            let u = plane(cb, width/2, x/2, z/2, false, 0, qc)?;
-            let v = plane(cr, width/2, x/2, z/2, false, 0, qc)?;
-            let code = if u.any_ac || v.any_ac { 2 } else if u.any_dc || v.any_dc { 1 } else { 0 };
-            b.ue(1 + mode + 4*code + if a.any_ac { 12 } else { 0 });
-            b.ue(0); b.ue(0); // chroma DC prediction, unchanged QP
-            let y0 = 4*row*(width/4) + 4*col;
-            let c0 = 2*row*(width/8) + 2*col;
-            putvlc::write(&mut b, &a.dc, 16, context(&yn, width/4, y0)?)?;
-            if a.any_ac { emit_ac(&mut b, &a, &mut yn, width/4, y0, true)?; }
-            if code != 0 {
-                putvlc::write(&mut b, &u.dc, 4, 0)?;
-                putvlc::write(&mut b, &v.dc, 4, 0)?;
-                if code == 2 {
-                    emit_ac(&mut b, &u, &mut bn, width/8, c0, false)?;
-                    emit_ac(&mut b, &v, &mut rn, width/8, c0, false)?;
-                }
-            }
+            block(&mut b, &mut recon, &mut counts, width, col, row, qp, false)?;
         }
     }
     b.nal(&mut out, 0x65);
+    if recon.len() != input.len() { return Err(Error::Malformed); }
     if out.len() > intra::LIMIT { return Err(Error::Unsupported); }
     Ok((out, recon))
 }

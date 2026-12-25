@@ -123,9 +123,12 @@ publication support as HLS. Clock arithmetic and synthetic MP4 tests run
 offline. With fixtures enabled, the suite generates flashes and impulses
 at 30000/1001 and 24000/1001 fps and checks their decoded positions.
 
-The [intra encoder](encoder.md) runs its reference checks in the suite.
-The optional [performance measurements](encoder.md#measurements) also
-need a C compiler for the small process launcher.
+The [intra encoder](encoder.md), [quantized IDRs](residual.md) and
+[timed sequences](timed.md) run their reference checks in the suite.
+Enabling fixtures adds FFmpeg comparisons with encoder reconstructions.
+The optional [intra measurements](encoder.md#measurements) also need a
+C compiler for the small process launcher. Only the photo benchmarks
+require the scikit-learn images. See the [crop sources and versions](encoder.md#directional-measurements).
 
 ## Using the box walker
 

@@ -1,0 +1,339 @@
+//! One timed Annex B access unit at a time. No reordering or lookahead.
+use crate::avc::Error;
+use crate::encoder::{self, Bits};
+use crate::motion::{choose, Candidate, NONE};
+use crate::residual;
+
+#[derive(Clone, Copy)]
+pub struct Counts {
+    pub skip: u8,
+    pub inter: u8,
+    pub intra: u8,
+    pub pcm: u8,
+}
+
+#[derive(Drop)]
+pub struct Packet {
+    pub bytes: Vec<u8>,
+    pub timescale: u32,
+    pub pts: u64,
+    pub duration: u32,
+    pub keyframe: bool,
+    pub frame_num: u8,
+    pub counts: Counts,
+}
+
+#[derive(Drop)]
+pub struct Encoder {
+    width: usize,
+    height: usize,
+    qp: u8,
+    gop: u8,
+    timescale: u32,
+    next: u64,
+    age: u8,
+    idr_id: u8,
+    reference: Vec<u8>,
+}
+
+#[total]
+fn advance(expected: u64, pts: u64, duration: u32) -> Result<u64, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (pts ≡ expected) × (0 < duration) × (n ≡ pts + duration) × (pts < n)
+    }
+{
+    if pts != expected || duration == 0 { return Err(Error::Malformed); }
+    pts.checked_add(duration as u64).ok_or(Error::Unsupported)
+}
+
+// Two-luma-pixel grid, so both luma and chroma have integral displacements.
+// Keep all vectors in the quarter-sample units used by the decoder.
+#[total]
+fn displacement(i: usize) -> i32
+    requires { i < 5 }
+    ensures { (pos 0 -ℤ pos 16 ≤ℤ result) × (result ≤ℤ pos 16) }
+    ensures { result +ℤ pos 16 ≡ pos (8 * i) }
+{
+    8 * i as i32 - 16
+}
+
+#[total]
+fn delta(value: i32, predictor: i32) -> Result<u8, Error>
+    ensures { (n : _) → result ≡ Ok n → n ≤ 64 }
+{
+    if value < -16 || value > 16 || predictor < -16 || predictor > 16 {
+        return Err(Error::Malformed);
+    }
+    let d = value - predictor;
+    Ok(if d <= 0 { (-2*d) as u8 } else { (2*d - 1) as u8 })
+}
+
+#[total]
+fn bits(code: u8) -> u32
+    ensures { result ≤ 31 }
+{
+    let len = 16 - (code as u16 + 1).leading_zeros();
+    2 * len - 1
+}
+
+// Clamp each reference coordinate separately as in H.264 edge extension.
+#[inline(always)]
+#[total]
+fn edge(v: i32, size: usize) -> usize
+    requires { 0 < size }
+    ensures { result < size }
+    ensures { v <ℤ pos 0 → result ≡ 0 }
+    ensures { pos size ≤ℤ v → result + 1 ≡ size }
+    ensures { pos 0 ≤ℤ v → v <ℤ pos size → pos result ≡ v }
+{
+    if v < 0 { 0 } else { (v as usize).min(size - 1) }
+}
+
+#[inline(always)]
+#[total]
+fn squared(a: u8, b: u8) -> u32
+    ensures { result ≤ 65025 }
+{
+    let d = a.abs_diff(b) as u32;
+    d * d
+}
+
+#[inline(always)]
+#[total]
+fn offset(base: usize, row: usize, stride: usize, col: usize) -> Result<usize, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (n ≡ base + row * stride + col) × (col < stride) × (n < 24576)
+    }
+{
+    if base > 20480 || row >= 128 || stride > 128 || col >= stride {
+        return Err(Error::Malformed);
+    }
+    let n = base + row * stride + col;
+    if n >= 24576 { return Err(Error::Malformed); }
+    Ok(n)
+}
+
+// Evaluate a candidate in all three planes. Only the final winner can
+// replace samples in the reconstruction, initially a copy of the input.
+#[never_panics]
+fn compensate(input: &[u8], prev: &[u8], out: &mut [u8], w: usize, h: usize,
+              col: usize, row: usize, mv: Candidate, write: bool) -> Result<u32, Error> {
+    if w < 16 || w > 128 || h < 16 || h > 128 || w % 16 != 0 || h % 16 != 0 ||
+       col >= w/16 || row >= h/16 || mv.x < -16 || mv.x > 16 || mv.y < -16 || mv.y > 16 ||
+       mv.x % 8 != 0 || mv.y % 8 != 0 {
+        return Err(Error::Malformed);
+    }
+    let area = w*h;
+    let mut sum = 0u32;
+    for plane in 0..3 {
+        let sub = if plane == 0 { 1 } else { 2 };
+        let start = match plane { 0 => 0, 1 => area, _ => area + area/4 };
+        let size = 16/sub;
+        let stride = w/sub;
+        let rows = h/sub;
+        let dx = mv.x / (4 * sub as i32);
+        let dy = mv.y / (4 * sub as i32);
+        for j in 0..size {
+            let y = row * size + j;
+            let sy = edge(y as i32 + dy, rows);
+            for i in 0..size {
+                let x = col * size + i;
+                let sx = edge(x as i32 + dx, stride);
+                let from = offset(start, sy, stride, sx)?;
+                let to = offset(start, y, stride, x)?;
+                if from >= prev.len() || to >= input.len() || (write && to >= out.len()) {
+                    return Err(Error::Malformed);
+                }
+                let v = prev[from];
+                sum = sum.checked_add(squared(input[to], v)).ok_or(Error::Malformed)?;
+                if write { out[to] = v; }
+            }
+        }
+    }
+    Ok(sum)
+}
+
+#[derive(Clone, Copy)]
+struct Choice {
+    mv: Candidate,
+    skip: bool,
+    dx: u8,
+    dy: u8,
+}
+
+#[never_panics]
+fn select(input: &[u8], prev: &[u8], w: usize, h: usize,
+          col: usize, row: usize, done: &[Candidate]) -> Result<(Choice, u32), Error> {
+    let cols = w/16;
+    if cols == 0 || cols > 8 || col >= cols || row >= 8 || done.len() != row * cols + col {
+        return Err(Error::Malformed);
+    }
+    let k = done.len();
+    let a = if col != 0 { done[k-1] } else { NONE };
+    let b = if row != 0 { done[k-cols] } else { NONE };
+    let c = if row == 0 { NONE } else if col+1 < cols { done[k-cols+1] }
+            else if col > 0 { done[k-cols-1] } else { NONE };
+    let predictor = choose(a, b, c, 0, false);
+    let inferred = choose(a, b, c, 5, false);
+    // Sum of squared errors + four per estimated bit. The first minimum
+    // wins. Consider skip first, then explicit P16 vectors in raster order.
+    let skip = Candidate { available: true, inter: true, x: inferred.0, y: inferred.1 };
+    let mut best = Choice { mv: skip, skip: true, dx: 0, dy: 0 };
+    let mut score = compensate(input, prev, &mut [], w, h, col, row, skip, false)?;
+    for y in 0..5 {
+        for x in 0..5 {
+            let mv = Candidate { available: true, inter: true,
+                                 x: displacement(x), y: displacement(y) };
+            let dx = delta(mv.x, predictor.0)?;
+            let dy = delta(mv.y, predictor.1)?;
+            let n = compensate(input, prev, &mut [], w, h, col, row, mv, false)?;
+            let cost = n.checked_add(4 * (2 + bits(dx) + bits(dy))).ok_or(Error::Malformed)?;
+            if cost < score {
+                best = Choice { mv, skip: false, dx, dy };
+                score = cost;
+            }
+        }
+    }
+    Ok((best, score))
+}
+
+// Isolate the trial bitstream, reconstruction and coefficient counts.
+// The same Intra16 transform as an IDR is legal in a P slice, with a
+// different macroblock type offset and possibly PCM neighbor contexts.
+#[never_panics]
+fn try_intra(input: &[u8], recon: &[u8], contexts: &residual::Contexts,
+             w: usize, h: usize, col: usize, row: usize, qp: u8, limit: u32)
+    -> Result<Option<(Vec<u8>, Bits, residual::Contexts)>, Error> {
+    // Even the shortest intra type, chroma mode, delta and DC token
+    // need at least eight bits. A tie favors an earlier motion candidate.
+    if limit <= 4 * 8 { return Ok(None); }
+    let mut trial = recon.to_vec();
+    let mut local = *contexts;
+    let mut b = Bits::new();
+    residual::block(&mut b, &mut trial, &mut local, w, col, row, qp, true)?;
+    if b.rbsp.len() > 65536 || b.used >= 8 { return Err(Error::Malformed); }
+    let rate = 4 * (8 * b.rbsp.len() as u32 + b.used as u32);
+    if rate >= limit { return Ok(None); }
+    // A zero displacement compares the colocated reconstructed samples.
+    let distortion = compensate(input, &trial, &mut [], w, h, col, row, NONE, false)?;
+    if distortion >= limit - rate { return Ok(None); }
+    Ok(Some((trial, b, local)))
+}
+
+#[never_panics]
+fn predicted(input: &[u8], prev: &[u8], w: usize, h: usize, frame_num: u8, qp: u8,
+             count: &mut Counts) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    if w == 0 || w > 128 || h == 0 || h > 128 || w % 16 != 0 || h % 16 != 0 ||
+       input.len() != w*h*3/2 || input.len() != prev.len() || frame_num > 15 {
+        return Err(Error::Malformed);
+    }
+    let mut b = Bits::new();
+    b.ue(0); b.ue(5); b.ue(0); b.bits(frame_num as u16, 4);
+    b.bits(0, 3); b.ue(0); b.ue(1); // one reference, default marking and QP, no deblocking
+    let mut recon = input.to_vec();
+    let (y, chroma) = input.split_at(w*h);
+    let (cb, cr) = chroma.split_at(w*h/4);
+    let mut contexts = residual::EMPTY;
+    let mut done = Vec::new();
+    let mut run = 0u8;
+    for row in 0..h/16 {
+        for col in 0..w/16 {
+            let (mut chosen, score) = select(input, prev, w, h, col, row, &done)?;
+            let pcm_cost = 4 * (9 + 384 * 8);
+            let intra = Candidate { available: true, ..NONE };
+            // Match the distortion-plus-rate cost across all modes. A tie
+            // with PCM keeps the predicted block (including Intra16).
+            let limit = score.min(pcm_cost + 1);
+            if let Some((next, trial, local)) =
+                try_intra(input, &recon, &contexts, w, h, col, row, qp, limit)?
+            {
+                b.ue(run);
+                run = 0;
+                for &byte in &trial.rbsp { b.bits(byte as u16, 8); }
+                b.bits(trial.current as u16, trial.used as u32);
+                contexts = local;
+                recon = next;
+                done.push(intra);
+                count.intra = count.intra.checked_add(1).ok_or(Error::Malformed)?;
+                continue;
+            }
+            if score > pcm_cost {
+                chosen = Choice { mv: intra, skip: false, dx: 0, dy: 0 };
+                residual::mark_pcm(&mut contexts, w, col, row)?;
+            } else {
+                compensate(input, prev, &mut recon, w, h, col, row, chosen.mv, true)?;
+            }
+            done.push(chosen.mv);
+            if chosen.skip {
+                run = run.checked_add(1).ok_or(Error::Malformed)?;
+                count.skip = count.skip.checked_add(1).ok_or(Error::Malformed)?;
+                continue;
+            }
+            b.ue(run);
+            run = 0;
+            if chosen.mv.inter {
+                count.inter = count.inter.checked_add(1).ok_or(Error::Malformed)?;
+                b.ue(0); b.ue(chosen.dx); b.ue(chosen.dy); b.ue(0); // no residual
+            } else {
+                count.pcm = count.pcm.checked_add(1).ok_or(Error::Malformed)?;
+                b.ue(30); b.align();
+                encoder::pcm(&mut b.rbsp, y, w, col, row, 16)?;
+                encoder::pcm(&mut b.rbsp, cb, w/2, col, row, 8)?;
+                encoder::pcm(&mut b.rbsp, cr, w/2, col, row, 8)?;
+            }
+        }
+    }
+    if run != 0 { b.ue(run); }
+    let mut bytes = Vec::new();
+    b.nal(&mut bytes, 0x41);
+    Ok((bytes, recon))
+}
+
+impl Encoder {
+    #[never_panics]
+    pub fn new(width: usize, height: usize, qp: u8, gop: u8, timescale: u32)
+        -> Result<Encoder, Error> {
+        if width == 0 || width > 128 || height == 0 || height > 128 || width % 16 != 0 ||
+           height % 16 != 0 || qp < 12 || qp > 48 || gop == 0 || timescale == 0 {
+            return Err(Error::Unsupported);
+        }
+        Ok(Encoder { width, height, qp, gop, timescale, next: 0, age: 0, idr_id: 0,
+                     reference: Vec::new() })
+    }
+
+    /// Borrow the last reconstructed picture until the next push.
+    #[never_panics]
+    pub fn reconstruction(&self) -> &[u8] { self.reference.as_slice() }
+
+    /// On any error the previous reference and clock remain valid. Retry at
+    /// the same timestamp. An accepted frame immediately returns one packet.
+    #[never_panics]
+    pub fn push(&mut self, input: &[u8], pts: u64, duration: u32, force: bool)
+        -> Result<Packet, Error> {
+        let next = advance(self.next, pts, duration)?;
+        let (w, h) = (self.width, self.height);
+        if w > 128 || h > 128 || input.len() != w*h*3/2 { return Err(Error::Malformed); }
+        let keyframe = self.age == 0 || self.age >= self.gop || force;
+        let frame_num = if keyframe { 0 } else { self.age % 16 };
+        let mut counts = Counts { skip: 0, inter: 0, intra: 0, pcm: 0 };
+        let (bytes, reconstructed) = if keyframe {
+            residual::idr(input, w, h, self.qp, self.idr_id)?
+        } else {
+            predicted(input, &self.reference, w, h, frame_num, self.qp, &mut counts)?
+        };
+        if reconstructed.len() != input.len() || bytes.is_empty() || bytes.len() > 65536 {
+            return Err(Error::Unsupported);
+        }
+        if keyframe {
+            self.idr_id ^= 1;
+            self.age = 1;
+        } else {
+            self.age = self.age.checked_add(1).ok_or(Error::Malformed)?;
+        }
+        self.reference = reconstructed;
+        self.next = next;
+        Ok(Packet { bytes, timescale: self.timescale, pts, duration, keyframe, frame_num, counts })
+    }
+}
