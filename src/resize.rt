@@ -1,0 +1,129 @@
+//! Scalar, separable bilinear interpolation of a cropped YUV420 view.
+use crate::crop::{Plane, View};
+
+const MAX_AXIS: usize = 32768;
+const ONE: u32 = 4096;
+const AREA: u32 = 16777216; // Q12 × Q12
+
+#[derive(Debug, Drop)]
+pub enum Error { Input, Size, Output }
+
+#[derive(Clone, Copy)]
+struct Taps {
+    a: usize,
+    b: usize,
+    left: u32,
+    right: u32,
+}
+
+// Position the destination pixel center in source coordinates. Before
+// rounding the phase, clamp outside centers to the nearest border pixel.
+#[total]
+fn taps(i: usize, src: usize, dst: usize) -> Taps
+    requires { (0 < src) × (src ≤ 32768) × (i < dst) × (dst ≤ 32768) }
+    ensures {
+        (result.a ≤ result.b) × (result.b < src) × (result.b ≤ result.a + 1)
+        × (result.left + result.right ≡ 4096)
+    }
+{
+    let center = (2 * i + 1) * src;
+    if center <= dst {
+        return Taps { a: 0, b: 0, left: ONE, right: 0 };
+    }
+    let num = center - dst;
+    let den = 2 * dst;
+    let a = num / den;
+    if a >= src - 1 {
+        return Taps { a: src - 1, b: src - 1, left: ONE, right: 0 };
+    }
+    let right = ((num % den * ONE as usize + dst) / den) as u32;
+    Taps { a, b: a + 1, left: ONE - right, right }
+}
+
+// Keep Q12 precision between passes. The largest partial sum is 255 × 4096.
+#[total]
+fn horizontal(a: u8, b: u8, t: Taps) -> u32
+    requires { t.left + t.right ≡ 4096 }
+    ensures { (result ≡ a * t.left + b * t.right) × (result ≤ 1044480) }
+{
+    a as u32 * t.left + b as u32 * t.right
+}
+
+// Even with half an area added for rounding, the Q24 sum fits in u32.
+#[total]
+fn vertical(a: u32, b: u32, t: Taps) -> u8
+    requires { (t.left + t.right ≡ 4096) × (a ≤ 1044480) × (b ≤ 1044480) }
+    ensures { result ≡ (a * t.left + b * t.right + 8388608) / 16777216 }
+{
+    ((a * t.left + b * t.right + AREA / 2) / AREA) as u8
+}
+
+#[never_panics]
+fn row(top: &[u8], bottom: &[u8], y: Taps, output: &mut [u8])
+    requires {
+        (0 < length top.now) × (length top.now ≤ 32768)
+        × (length top.now ≡ length bottom.now) × (y.left + y.right ≡ 4096)
+        × (length output.old ≤ 32768)
+    }
+{
+    for i in 0..output.len() {
+        let x = taps(i, top.len(), output.len());
+        let a = horizontal(top[x.a], top[x.b], x);
+        let b = horizontal(bottom[x.a], bottom[x.b], x);
+        output[i] = vertical(a, b, y);
+    }
+}
+
+#[never_panics]
+fn plane(p: Plane, input: &[u8], width: usize, height: usize, out: &mut [u8])
+    -> Result<(), Error>
+{
+    if p.width == 0 || p.width > MAX_AXIS || p.height == 0 || p.height > MAX_AXIS
+        || width == 0 || width > MAX_AXIS || height == 0 || height > MAX_AXIS {
+        return Err(Error::Size);
+    }
+    for j in 0..height {
+        let y = taps(j, p.height, height);
+        let a = p.offset(0, y.a).map_err(|_| Error::Input)?;
+        let b = p.offset(0, y.b).map_err(|_| Error::Input)?;
+        if a > input.len() || p.width > input.len() - a
+            || b > input.len() || p.width > input.len() - b {
+            return Err(Error::Input);
+        }
+        let d = j * width;
+        if d > out.len() || width > out.len() - d { return Err(Error::Output); }
+        row(&input[a..a + p.width], &input[b..b + p.width], y, &mut out[d..d + width]);
+    }
+    Ok(())
+}
+
+/// Tight Y + Cb + Cr byte count. Both chroma axes round up independently.
+#[total]
+pub fn size(width: usize, height: usize) -> Result<usize, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (0 < width) × (width ≤ 32768) × (0 < height) × (height ≤ 32768)
+        × (n ≡ width * height + 2 * ((width + 1) / 2) * ((height + 1) / 2))
+    }
+{
+    if width == 0 || width > MAX_AXIS || height == 0 || height > MAX_AXIS {
+        return Err(Error::Size);
+    }
+    Ok(width * height + 2 * ((width + 1) / 2) * ((height + 1) / 2))
+}
+
+/// Use the original three source buffers with the view. No scratch storage.
+#[never_panics]
+pub fn scale(view: View, y: &[u8], cb: &[u8], cr: &[u8],
+             width: usize, height: usize, out: &mut [u8]) -> Result<(), Error> {
+    view.validate([y.len(), cb.len(), cr.len()]).map_err(|_| Error::Input)?;
+    size(view.y.width, view.y.height)?;
+    if size(width, height)? != out.len() { return Err(Error::Output); }
+    let w = (width + 1) / 2;
+    let h = (height + 1) / 2;
+    let (luma, chroma) = out.split_at_mut(width * height);
+    let (blue, red) = chroma.split_at_mut(w * h);
+    plane(view.y, y, width, height, luma)?;
+    plane(view.cb, cb, w, h, blue)?;
+    plane(view.cr, cr, w, h, red)
+}

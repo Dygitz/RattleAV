@@ -214,6 +214,8 @@ The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
 packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.
 The [crop API](docs/crop.md) selects a zero-copy 4:2:0 view with an even
 origin, including odd-sized rectangles on padded source planes.
+The [bilinear resizer](docs/resize.md) scales all three planes of a full
+frame or crop into tightly packed YUV420 using fixed-point weights.
 
 The [2× downscaler](docs/scale.md) halves a Gray8 plane with a 2 × 2 box
 filter. Its scalar and SIMD paths use the same rounding rule, including
