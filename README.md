@@ -219,6 +219,11 @@ prediction with exact reconstruction or an eight-unit error limit,
 falling back to literal samples. See the [mode comparisons](docs/encoder.md#directional-measurements)
 before choosing a mode. The Annex B experiment and intra encoder are library APIs.
 
+The [quantized encoder](docs/residual.md) writes full luma and chroma
+residuals for Intra16×16 pictures at QP 12–48. It returns the reconstructed
+planes alongside the bitstream. See the [rate and distortion results](docs/residual.md#rate-and-distortion)
+for seven settings on the same inputs.
+
 The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
 packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.
 The [crop API](docs/crop.md) selects a zero-copy 4:2:0 view with an even
