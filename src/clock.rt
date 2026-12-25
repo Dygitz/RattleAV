@@ -1,0 +1,102 @@
+//! Absolute movie-time boundaries to half-open PCM frame ranges.
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub start: u128,
+    pub end: u128,
+}
+
+#[total]
+fn nearest(x: u128, d: u64) -> u128
+    requires { 0 < d }
+    requires { x < 2 ^ 120 }
+    ensures { result ≡ (2 * x + d) / (2 * d) }
+    ensures { (2 * result * d ≤ 2 * x + d) × (2 * x < 2 * result * d + d) }
+{
+    (2*x + d as u128) / (2*d as u128)
+}
+
+#[total]
+pub fn project(start: u128, end: u128, scale: u64, rate: u32) -> Option<Range>
+    ensures {
+        (r : _) → result ≡ Some r →
+        (0 < scale) × (0 < rate) × (start ≤ end) × (r.start ≤ r.end)
+        × (r.start ≡ (2 * start * rate + scale) / (2 * scale))
+        × (r.end ≡ (2 * end * rate + scale) / (2 * scale))
+        × (2 * r.start * scale ≤ 2 * start * rate + scale)
+        × (2 * start * rate < 2 * r.start * scale + scale)
+        × (2 * r.end * scale ≤ 2 * end * rate + scale)
+        × (2 * end * rate < 2 * r.end * scale + scale)
+        × (r.end * scale + start * rate < r.start * scale + end * rate + scale)
+        × (r.start * scale + end * rate < r.end * scale + start * rate + scale)
+    }
+    ensures {
+        result ≡ None →
+        (scale ≡ 0) ⊎ (rate ≡ 0) ⊎ (96000 < rate) ⊎ (end < start) ⊎ (2 ^ 98 ≤ end)
+    }
+{
+    if scale == 0 || rate == 0 || rate > 96000 || start > end || end >= 1 << 98 {
+        return None;
+    }
+    let first = nearest(start * rate as u128, scale);
+    let last = nearest(end * rate as u128, scale);
+    Some(Range { start: first, end: last })
+}
+
+/// Product clock. A movie tick lasts video ticks, a video tick lasts movie
+/// ticks. Keep an empty edit exact even when it spans a fraction of a frame.
+#[derive(Clone, Copy)]
+pub struct Clock {
+    pub movie: u32,
+    pub video: u32,
+    pub delay: u64,
+    pub origin: u64,
+    pub length: Option<u64>,
+}
+
+impl Clock {
+    #[total]
+    pub fn scale(&self) -> u64
+        ensures { result ≡ self.now.movie * self.now.video }
+    {
+        self.movie as u64 * self.video as u64
+    }
+
+    /// Clip a presentation boundary to the media edit, then place the result
+    /// after the empty edit. Do not use the packet's already rounded delay.
+    #[total]
+    pub fn boundary(&self, decode: u64, offset: i64) -> u128
+        ensures { (self.now.delay * self.now.video ≤ result) × (result < 2 ^ 98) }
+    {
+        let delta = decode as i128 + offset as i128 - self.origin as i128;
+        let rel = if delta > 0 { delta as u128 * self.movie as u128 } else { 0 };
+        let clipped = match self.length {
+            Some(n) => rel.min(n as u128 * self.video as u128),
+            None => rel,
+        };
+        self.delay as u128 * self.video as u128 + clipped
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Portion {
+    pub start: u128,
+    pub end: u128,
+    pub silence: u128,
+}
+
+/// Clipping at WAV EOF never loses time or consumes one sample twice.
+#[total]
+pub fn clip(span: Range, frames: u64) -> Portion
+    requires { span.start ≤ span.end }
+    ensures {
+        (result.start ≤ result.end) × (result.end ≤ frames)
+        × (result.start ≤ span.start) × (result.end ≤ span.end)
+        × ((result.start ≡ span.start) ⊎ (result.start ≡ frames))
+        × ((result.end ≡ span.end) ⊎ (result.end ≡ frames))
+        × (result.end + result.silence + span.start ≡ result.start + span.end)
+    }
+{
+    let start = span.start.min(frames as u128);
+    let end = span.end.min(frames as u128);
+    Portion { start, end, silence: span.end - span.start - (end - start) }
+}

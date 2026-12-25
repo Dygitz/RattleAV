@@ -36,8 +36,10 @@ retained duration makes the new movie duration unknown. Each track keeps
 its edit list, timestamps, sample bytes and codec configuration.
 
 Selectors must be distinct, in range and explicit. Wildcards, stream
-types and negative indices are unsupported. Only ordinary MP4 copy accepts multiple
-maps. Raw video decoding and AAC extraction each require one map. All source track headers must parse, even
+types and negative indices are unsupported. MP4 copy accepts multiple
+maps. [Synchronized extraction](sync.md) requires two maps, video first.
+Standalone video or audio decoding from MP4 requires one map.
+All source track headers must parse, even
 when selecting a subset. Codec and sample tables are checked only on
 the requested tracks. An omitted audio or video track may therefore use
 an unsupported codec, but a subtitle handler still rejects the file.

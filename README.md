@@ -39,6 +39,21 @@ To check a default all-track copy independently, install ffprobe and run the com
 python3 -B fixtures/roundtrip.py input.mp4 output.mp4
 ```
 
+## Extract synchronized video and audio
+
+Map one video and one audio stream in that order. This example assumes
+video at index 0 and audio at index 1.
+
+```sh
+build/rattleprobe -show_streams input.mp4
+build/rattleav -i input.mp4 -map 0:0 -map 0:1 -f sync pair
+```
+
+The new directory contains cropped `video.yuv`, edited `audio.wav` and a
+`timeline.jsonl` index. The index gives the exact presentation interval
+and matching WAV sample range for each frame. See [the timeline guide](docs/sync.md)
+for gap handling and a reproducible flash and impulse example.
+
 ## Decode a video
 
 Select one video by its zero-based stream index. For example, if stream 0

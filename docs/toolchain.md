@@ -118,6 +118,11 @@ With fixtures enabled, FFmpeg supplies additional mono and stereo streams
 and independent decodes for [WAV extraction](extract.md). The comparison
 uses known PCM lengths so the expected count is independent of edit rounding.
 
+The [synchronized extraction tests](sync.md) use the same directory
+publication support as HLS. Clock arithmetic and synthetic MP4 tests run
+offline. With fixtures enabled, the suite generates flashes and impulses
+at 30000/1001 and 24000/1001 fps and checks their decoded positions.
+
 The [intra encoder](encoder.md) runs its reference checks in the suite.
 The optional [performance measurements](encoder.md#measurements) also
 need a C compiler for the small process launcher.

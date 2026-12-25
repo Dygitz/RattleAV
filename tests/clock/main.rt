@@ -1,0 +1,40 @@
+//! Exercise the production conversion at successive absolute frame boundaries.
+mod clock;
+use clock::{Clock, project, clip};
+
+#[unconfined]
+fn main() {
+    assert!(project(0, 0, 0, 1).is_none());
+    assert!(project(0, 0, 1, 0).is_none());
+    assert!(project(0, 0, 1, 96001).is_none());
+    assert!(project(1, 0, 1, 1).is_none());
+    assert!(project(0, 1 << 98, 1, 1).is_none());
+    let top = project(0, (1 << 98)-1, 1, 96000).unwrap();
+    assert!(top.end == ((1u128 << 98)-1)*96000);
+    let c = Clock { movie: u32::MAX, video: u32::MAX, delay: u64::MAX,
+                    origin: 0, length: None };
+    let last = c.boundary(u64::MAX, i64::MAX);
+    assert!(last > u64::MAX as u128);
+    let t = project(last, last, c.scale(), 96000).unwrap();
+    assert!(t.start == t.end);
+    let mut args = std::env::args().skip(1);
+    let movie = args.next().unwrap().parse::<u32>().unwrap();
+    let video = args.next().unwrap().parse::<u32>().unwrap();
+    let rate = args.next().unwrap().parse::<u32>().unwrap();
+    let delay = args.next().unwrap().parse::<u64>().unwrap();
+    let base = args.next().unwrap().parse::<u64>().unwrap();
+    let step = args.next().unwrap().parse::<u64>().unwrap();
+    let count = args.next().unwrap().parse::<u64>().unwrap();
+    let frames = args.next().unwrap().parse::<u64>().unwrap();
+    let clock = Clock { movie, video, delay, origin: 0, length: None };
+    let mut previous = None;
+    for i in 0..count {
+        let start = clock.boundary(base.checked_add(i.checked_mul(step).unwrap()).unwrap(), 0);
+        let end = clock.boundary(base.checked_add((i+1).checked_mul(step).unwrap()).unwrap(), 0);
+        let span = project(start, end, clock.scale(), rate).unwrap();
+        let p = clip(span, frames);
+        if let Some(n) = previous { assert!(n == p.start); }
+        previous = Some(p.end);
+        println!("{} {} {} {} {}", span.start, span.end, p.start, p.end, p.silence);
+    }
+}
