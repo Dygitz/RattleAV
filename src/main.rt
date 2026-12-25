@@ -7,6 +7,7 @@ mod timing;
 mod aac;
 mod avc;
 pub mod probe;
+mod webm;
 mod json;
 
 use probe::Error;
@@ -15,7 +16,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
 const HELP: &str = "Usage: rattleprobe [-v error] [-show_format] [-show_streams] [-of json] [--] FILE\n\
-Inspect an ordinary local MP4 containing H.264 video or AAC-LC audio.\n\
+Inspect a local MP4 (H.264, AAC-LC) or WebM (VP9, Opus).\n\
 Select at least one of -show_format and -show_streams. Each option may appear once.\n\
 Use -- before a filename beginning with a dash. Use --help alone for this message.\n\
 Examples:\n  rattleprobe -show_streams movie.mp4\n  rattleprobe -v error -show_format -show_streams -of json -- -clip.mp4\n";

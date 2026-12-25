@@ -81,6 +81,15 @@ class CommandLine(unittest.TestCase):
         for key in ("format", "streams"):
             self.assertEqual(json.loads(self.success("-show_" + key, NAME)), {key: data[key]})
 
+    def test_mp4_size_collides_with_ebml_signature(self):
+        # The first word is both a legal MP4 size and the WebM header ID.
+        with (self.root / "large.mp4").open("wb") as file:
+            file.write(bytes.fromhex("1a45dfa3") + b"mdat")
+            file.seek(0x1A45DFA3)
+            file.write(PAIR)
+        streams = json.loads(self.success(STREAMS, "large.mp4"))["streams"]
+        self.assertEqual([s["codec_name"] for s in streams], ["aac", "h264"])
+
     def test_literal_path(self):
         for args in [(FORMAT, "--", "-clip.mp4"), (FORMAT, "./-clip.mp4")]:
             self.assertEqual(json.loads(self.success(*args))["format"]["filename"], args[-1])

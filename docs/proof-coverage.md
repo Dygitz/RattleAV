@@ -55,6 +55,15 @@ the decode clock by its duration. Tests check the choice of track, defaults
 and associated media box against synthetic cases and ffprobe. The contracts
 do not establish that different runs have disjoint payloads.
 
+## WebM
+
+The [WebM reader](webm.md) bounds variable-length integers and proves that
+each successful child step advances to the payload end inside its parent,
+even for an empty element. It bounds the nesting depth and proves that
+the accepted tick rate times the tick period in nanoseconds is one billion.
+Tests check field decoding, track selection and JSON output. The probe
+skips Cluster payloads and makes no claim about media block validity.
+
 ## Contract map
 
 Read each `ensures` in the linked source with its function signature.

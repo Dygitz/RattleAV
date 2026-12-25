@@ -1,0 +1,310 @@
+//! A finite WebM metadata walk. Media payloads stay outside the parser.
+use crate::boxes::{self, Span, Walker};
+use crate::probe::{Codec, Container, Error, Report, Stream};
+use crate::timing::Timeline;
+
+const BAD: &str = "invalid WebM element";
+const EBML: u32 = 0x1a45dfa3;
+const SEGMENT: u32 = 0x18538067;
+const INFO: u32 = 0x1549a966;
+const TRACKS: u32 = 0x1654ae6b;
+const CLUSTER: u32 = 0x1f43b675;
+
+#[unconfined]
+#[never_panics]
+fn read(w: &mut Walker, span: Span, offset: u64, data: &mut [u8]) -> Result<(), Error> {
+    w.read_at(span, offset, data).map_err(|e| match e {
+        boxes::Error::Io => Error::Io("cannot read WebM metadata"),
+        _ => Error::Malformed(BAD),
+    })
+}
+
+/// IDs retain the marker. Sizes strip it and may use a longer encoding.
+#[never_panics]
+fn vint(bytes: &[u8], id: bool) -> Result<(u64, usize), Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (0 < p.1) × (p.1 ≤ 8) × (p.1 ≤ length bytes.now)
+        × (id ≡ true → p.1 ≤ 4)
+    }
+{
+    let first = *bytes.first().ok_or(Error::Malformed(BAD))?;
+    if first == 0 { return Err(Error::Malformed("missing EBML width marker")); }
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || (id && width > 4) { return Err(Error::Malformed(BAD)); }
+    if width > bytes.len() { return Err(Error::Malformed("truncated EBML integer")); }
+    let mut raw = 0u64;
+    for b in &bytes[..width] { raw = (raw << 8) | *b as u64; }
+    let marker = 1u64 << (7 * width);
+    let data = raw & (marker - 1);
+    if id {
+        if data == marker - 1 || (width > 1 && data < (marker >> 7) - 1) {
+            return Err(Error::Malformed("reserved or overlong EBML ID"));
+        }
+        Ok((raw, width))
+    } else {
+        if data == marker - 1 { return Err(Error::Unsupported("unknown-size EBML element")); }
+        Ok((data, width))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Element {
+    tag: u32,
+    body: Span,
+}
+
+#[derive(Drop)]
+struct Children {
+    parent: Span,
+    at: u64,
+    count: usize,
+}
+
+impl Children {
+    #[total]
+    fn new(parent: Span) -> Children {
+        Children { parent, at: parent.start, count: 0 }
+    }
+
+    /// The next sibling starts at the exclusive end, even for empty leaves.
+    #[unconfined]
+    #[never_panics]
+    fn next(&mut self, w: &mut Walker) -> Result<Option<Element>, Error>
+        ensures { self.new.parent ≡ self.old.parent }
+        ensures { result ≡ Ok None → self.old.at ≡ self.old.parent.end }
+        ensures {
+            (e : _) → result ≡ Ok (Some e) →
+            (self.old.parent.start ≤ self.old.at) × (self.old.at < e.body.start)
+            × (e.body.start ≤ e.body.end) × (e.body.end ≤ self.old.parent.end)
+            × (e.body.depth ≡ self.old.parent.depth + 1) × (e.body.depth ≤ 5)
+            × (self.old.at < self.new.at) × (self.new.at ≡ e.body.end)
+        }
+    {
+        let p = self.parent;
+        if self.at == p.end { return Ok(None); }
+        if self.at < p.start || self.at > p.end { return Err(Error::Malformed(BAD)); }
+        if p.depth >= 5 || self.count >= 65536 {
+            return Err(Error::Unsupported("EBML walk limit"));
+        }
+        let left = p.end - self.at;
+        let mut head = [0u8; 12];
+        let len = left.min(12) as usize;
+        read(w, p, self.at - p.start, &mut head[..len])?;
+        let (tag, a) = vint(&head[..len], true)?;
+        if tag > u32::MAX as u64 { return Err(Error::Malformed(BAD)); }
+        let (size, b) = vint(&head[a..len], false)?;
+        let start = self.at + (a + b) as u64;
+        if size > p.end - start { return Err(Error::Malformed("EBML element exceeds parent")); }
+        let body = Span { start, end: start + size, depth: p.depth + 1 };
+        self.at = body.end;
+        self.count += 1;
+        Ok(Some(Element { tag: tag as u32, body }))
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn fields(w: &mut Walker, parent: Span) -> Result<Vec<Element>, Error> {
+    let mut children = Children::new(parent);
+    let mut items = Vec::new();
+    while let Some(e) = children.next(w)? {
+        if items.len() >= 256 { return Err(Error::Unsupported("too many WebM fields")); }
+        items.push(e);
+    }
+    Ok(items)
+}
+
+#[never_panics]
+fn find(items: &[Element], tag: u32) -> Result<Option<Span>, Error> {
+    let mut found = None;
+    for e in items {
+        if e.tag == tag {
+            if found.is_some() { return Err(Error::Malformed("duplicate WebM field")); }
+            found = Some(e.body);
+        }
+    }
+    Ok(found)
+}
+
+#[never_panics]
+fn required(items: &[Element], tag: u32) -> Result<Span, Error> {
+    find(items, tag)?.ok_or(Error::Malformed("missing required WebM field"))
+}
+
+#[unconfined]
+#[never_panics]
+fn uint(w: &mut Walker, span: Span) -> Result<u64, Error> {
+    if span.end <= span.start || span.end - span.start > 8 { return Err(Error::Malformed(BAD)); }
+    let n = (span.end - span.start) as usize;
+    let mut bytes = [0u8; 8];
+    read(w, span, 0, &mut bytes[8 - n..])?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
+#[unconfined]
+#[never_panics]
+fn value(w: &mut Walker, items: &[Element], tag: u32, default: u64) -> Result<u64, Error> {
+    match find(items, tag)? {
+        None => Ok(default),
+        Some(span) => uint(w, span),
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn positive(w: &mut Walker, items: &[Element], tag: u32) -> Result<u32, Error> {
+    let n = uint(w, required(items, tag)?)?;
+    if n == 0 { return Err(Error::Malformed("zero WebM track number or dimension")); }
+    if n > u32::MAX as u64 { return Err(Error::Unsupported("WebM integer exceeds 32 bits")); }
+    Ok(n as u32)
+}
+
+#[unconfined]
+#[never_panics]
+fn equals(w: &mut Walker, s: Span, expected: &[u8]) -> Result<bool, Error> {
+    if s.start > s.end || s.end - s.start != expected.len() as u64 { return Ok(false); }
+    let mut data = [0u8; 8];
+    if expected.len() > data.len() { return Err(Error::Malformed(BAD)); }
+    let bytes = &mut data[..expected.len()];
+    read(w, s, 0, bytes)?;
+    Ok(&*bytes == expected)
+}
+
+#[unconfined]
+#[never_panics]
+fn header(w: &mut Walker, span: Span) -> Result<(), Error> {
+    let f = fields(w, span)?;
+    if !equals(w, required(&f, 0x4282)?, b"webm")? {
+        return Err(Error::Unsupported("expected WebM document type"));
+    }
+    let version = value(w, &f, 0x4287, 1)?;
+    let reader = value(w, &f, 0x4285, 1)?;
+    if reader == 0 || reader > version { return Err(Error::Malformed("invalid WebM version")); }
+    if reader > 4 || value(w, &f, 0x42f7, 1)? != 1 || value(w, &f, 0x42f2, 4)? != 4
+        || value(w, &f, 0x42f3, 8)? != 8 {
+        return Err(Error::Unsupported("unsupported WebM reader version or EBML widths"));
+    }
+    Ok(())
+}
+
+/// The shared timeline stores ticks per second as an integer.
+#[total]
+fn scale(nanos: u64) -> Result<u32, Error>
+    ensures {
+        (hz : _) → result ≡ Ok hz →
+        (0 < nanos) × (0 < hz) × (hz * nanos ≡ 1000000000)
+    }
+{
+    if nanos == 0 { return Err(Error::Malformed("zero WebM timestamp scale")); }
+    let hz = 1_000_000_000 / nanos;
+    if hz == 0 || hz > 1_000_000_000 || hz as u128 * nanos as u128 != 1_000_000_000 {
+        return Err(Error::Unsupported("non-integral WebM ticks per second"));
+    }
+    Ok(hz as u32)
+}
+
+#[unconfined]
+#[never_panics]
+fn clock(w: &mut Walker, info: Span) -> Result<Timeline, Error> {
+    let f = fields(w, info)?;
+    let nanos = value(w, &f, 0x2ad7b1, 1_000_000)?;
+    Ok(Timeline { timescale: scale(nanos)?, duration: None })
+}
+
+#[unconfined]
+#[never_panics]
+fn audio(w: &mut Walker, span: Span, private: Span) -> Result<Codec, Error> {
+    let f = fields(w, span)?;
+    let channels = value(w, &f, 0x9f, 1)?;
+    if channels == 0 { return Err(Error::Malformed("zero audio channels")); }
+    if channels > 2 { return Err(Error::Unsupported("only mono and stereo Opus")); }
+    // IEEE-754 48,000 in single and double precision. OpusHead's input rate
+    // describes the original audio before encoding, not the playback clock.
+    let rate = required(&f, 0xb5)?;
+    if !equals(w, rate, &[0x47, 0x3b, 0x80, 0])?
+        && !equals(w, rate, &[0x40, 0xe7, 0x70, 0, 0, 0, 0, 0])? {
+        return Err(Error::Unsupported("expected 48 kHz WebM Opus"));
+    }
+    if find(&f, 0x78b5)?.is_some() { return Err(Error::Unsupported("audio output rate override")); }
+    let mut head = [0u8; 19];
+    read(w, private, 0, &mut head)?;
+    if &head[..8] != b"OpusHead" || head[9] as u64 != channels {
+        return Err(Error::Malformed("invalid OpusHead or channel count"));
+    }
+    if head[8] != 1 || head[18] != 0 { return Err(Error::Unsupported("Opus version or mapping")); }
+    if private.start > private.end || private.end - private.start != 19 {
+        return Err(Error::Malformed("bad OpusHead length"));
+    }
+    Ok(Codec::Opus(channels as u8))
+}
+
+#[unconfined]
+#[never_panics]
+fn track(w: &mut Walker, entry: Span, timeline: Timeline) -> Result<Stream, Error> {
+    let f = fields(w, entry)?;
+    if find(&f, 0x6d80)?.is_some() || find(&f, 0x23314f)?.is_some()
+        || find(&f, 0x537f)?.is_some() || find(&f, 0x6fab)?.is_some() {
+        return Err(Error::Unsupported("track transform or timing override"));
+    }
+    let id = positive(w, &f, 0xd7)?;
+    let kind = uint(w, required(&f, 0x83)?)?;
+    let name = required(&f, 0x86)?;
+    let codec = if kind == 1 && equals(w, name, b"V_VP9")? {
+        if find(&f, 0xe1)?.is_some() { return Err(Error::Malformed(BAD)); }
+        let v = fields(w, required(&f, 0xe0)?)?;
+        Codec::Vp9(positive(w, &v, 0xb0)?, positive(w, &v, 0xba)?)
+    } else if kind == 2 && equals(w, name, b"A_OPUS")? {
+        if find(&f, 0xe0)?.is_some() { return Err(Error::Malformed(BAD)); }
+        audio(w, required(&f, 0xe1)?, required(&f, 0x63a2)?)?
+    } else {
+        return Err(Error::Unsupported("expected VP9 or Opus track"));
+    };
+    Ok(Stream { id, timeline, codec })
+}
+
+#[unconfined]
+#[never_panics]
+pub fn inspect(w: &mut Walker) -> Result<Report, Error> {
+    let mut root = Children::new(w.root());
+    let h = root.next(w)?.ok_or(Error::Malformed(BAD))?;
+    if h.tag != EBML { return Err(Error::Malformed(BAD)); }
+    header(w, h.body)?;
+    let s = root.next(w)?.ok_or(Error::Malformed("missing WebM segment"))?;
+    if s.tag != SEGMENT || root.next(w)?.is_some() {
+        return Err(Error::Unsupported("expected one WebM segment"));
+    }
+    let mut children = Children::new(s.body);
+    let mut info = None;
+    let mut tracks = None;
+    let mut media = false;
+    while let Some(e) = children.next(w)? {
+        match e.tag {
+            INFO => {
+                if info.is_some() { return Err(Error::Malformed("duplicate WebM Info")); }
+                info = Some(e.body);
+            }
+            TRACKS => {
+                if tracks.is_some() { return Err(Error::Malformed("duplicate WebM Tracks")); }
+                tracks = Some(e.body);
+            }
+            CLUSTER => media = true,
+            _ => {}
+        }
+    }
+    if !media { return Err(Error::Malformed("missing WebM Cluster")); }
+    let timeline = clock(w, info.ok_or(Error::Malformed("missing WebM Info"))?)?;
+    let mut streams: Vec<Stream> = Vec::new();
+    let mut entries = Children::new(tracks.ok_or(Error::Malformed("missing WebM Tracks"))?);
+    while let Some(e) = entries.next(w)? {
+        if e.tag != 0xae { continue; }
+        if streams.len() >= 64 { return Err(Error::Unsupported("more than 64 WebM tracks")); }
+        let item = track(w, e.body, timeline)?;
+        for prior in &streams {
+            if prior.id == item.id { return Err(Error::Malformed("duplicate WebM track number")); }
+        }
+        streams.push(item);
+    }
+    if streams.is_empty() { return Err(Error::Malformed("no WebM tracks")); }
+    Ok(Report { container: Container::Webm, timeline, streams })
+}
