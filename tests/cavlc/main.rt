@@ -1,0 +1,36 @@
+mod reader;
+mod boxes;
+mod avc;
+mod cavlc;
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+
+// Exercise one residual at a selectable bit alignment. Report the exact
+// next bit position so a trailing sentinel cannot be silently consumed.
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(mut file) = File::open(path) else { return 3 };
+    let Ok(meta) = file.metadata() else { return 3 };
+    if meta.len() < 5 || meta.len() > 128 { return 2; }
+    let mut data = vec![0u8; meta.len() as usize];
+    if file.read_exact(&mut data).is_err() { return 3; }
+    let mut bits = avc::Bits { bytes: &data[5..], pos: data[2] as usize };
+    let end = u16::from_be_bytes([data[3], data[4]]) as usize;
+    match cavlc::read(&mut bits, end, data[0], data[1]) {
+        Ok(block) => {
+            let mut out = io::stdout();
+            if bits.pos > 1024 { return 4; }
+            if out.write_all(&[block.count]).is_err() ||
+               out.write_all(&(bits.pos as u32).to_be_bytes()).is_err() { return 3; }
+            for entry in &block.levels {
+                if out.write_all(&entry.to_be_bytes()).is_err() { return 3; }
+            }
+            0
+        }
+        Err(_) if bits.pos != data[2] as usize => 6,
+        Err(avc::Error::Unsupported) => 5,
+        Err(_) => 4,
+    }
+}

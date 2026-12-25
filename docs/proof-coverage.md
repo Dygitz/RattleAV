@@ -83,6 +83,16 @@ unescaped bytes. [Reference checks](../tests/access_units/check.py) compare
 packet positions, clocks, frame identifiers and slice boundaries with
 ffprobe and FFmpeg. Macroblock coverage remains a decoder obligation.
 
+## H.264 residuals
+
+The [CAVLC contracts](cavlc.md) check token counts, nonzero level bounds,
+run placement, bit consumption and cursor rollback. The [inverse
+transforms](transform.md) check indices, scaling limits, signed narrowing,
+residual bounds and exact clipping. An [independent encoder](../tests/cavlc/check.py)
+checks the decoded coefficients and bit positions. [Block tests](../tests/transform/check.py)
+compare signed corrections with a separate integer model and pixels with
+FFmpeg. Callers provide neighbor counts, block modes and predictions.
+
 ## H.264 intra reconstruction
 
 The [intra decoder](intra.md) checks cursor progress, dimensions, rounded

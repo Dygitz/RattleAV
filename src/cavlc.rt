@@ -1,0 +1,283 @@
+//! Decode one CAVLC residual_block from an unescaped 8-bit 4:2:0 slice.
+//! See ITU-T H.264 clauses 7.3.5.3.1 and 9.2.
+
+use crate::avc::{Bits, Error};
+
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub levels: [i32; 16],
+    pub count: u8,
+}
+
+// One row per code length, shortest first. Each header 0xFN gives the
+// first code F and N symbols indexed by code - F. Empty rows skip a
+// length. A 255 hole belongs to a longer code. Never peek past the VLC.
+#[never_panics]
+fn vlc(bits: &mut Bits, rows: &[u8]) -> Result<u8, Error> {
+    let mut at = 0;
+    let mut code = 0u32;
+    for _ in 0..16 {
+        let header = *rows.get(at).ok_or(Error::Malformed)?;
+        let first = (header >> 4) as u32;
+        let width = (header & 15) as u32;
+        code = code.checked_mul(2).ok_or(Error::Malformed)? | if bits.bit()? { 1 } else { 0 };
+        at = at.checked_add(1).ok_or(Error::Malformed)?;
+        if code >= first && code - first < width {
+            let index = at.checked_add((code - first) as usize).ok_or(Error::Malformed)?;
+            let symbol = *rows.get(index).ok_or(Error::Malformed)?;
+            if symbol != 255 { return Ok(symbol); }
+        }
+        at = at.checked_add(width as usize).ok_or(Error::Malformed)?;
+    }
+    Err(Error::Malformed)
+}
+
+// Table 9-5. Each symbol is 4 * TotalCoeff + TrailingOnes.
+#[never_panics]
+fn token(bits: &mut Bits, max_coeff: u8, nc: u8) -> Result<(u8, u8), Error>
+    ensures {
+        (t : _) → result ≡ Ok t →
+        (t.0 ≤ max_coeff) × (t.0 ≤ 16) × (t.1 ≤ t.0) × (t.1 ≤ 3)
+    }
+{
+    let symbol = if max_coeff == 4 {
+        if nc != 0 { return Err(Error::Unsupported); }
+        vlc(bits, &[
+            0x11, 5,
+            0x11, 0,
+            0x11, 10,
+            0x00,
+            0x00,
+            0x26, 16, 12, 8, 15, 9, 4,
+            0x04, 19, 255, 14, 13,
+            0x22, 18, 17,
+        ])?
+    } else if !matches!(max_coeff, 15 | 16) || nc > 16 {
+        return Err(Error::Unsupported);
+    } else if nc < 2 {
+        vlc(bits, &[
+            0x11, 0,
+            0x11, 5,
+            0x11, 10,
+            0x00,
+            0x31, 15,
+            0x33, 19, 9, 4,
+            0x42, 23, 14,
+            0x44, 27, 18, 13, 8,
+            0x44, 31, 22, 17, 12,
+            0x44, 35, 26, 21, 16,
+            0x44, 39, 30, 25, 20,
+            0x00,
+            0x88, 32, 38, 33, 28, 43, 34, 29, 24,
+            0x88, 51, 46, 41, 40, 47, 42, 37, 36,
+            0x1f, 53, 255, 255, 255, 255, 255, 255, 59, 54, 49, 48, 55, 50, 45, 44,
+            0x4c, 64, 66, 65, 60, 67, 62, 61, 56, 63, 58, 57, 52,
+        ])?
+    } else if nc < 4 {
+        vlc(bits, &[
+            0x00,
+            0x22, 5, 0,
+            0x31, 10,
+            0x42, 19, 15,
+            0x62, 23, 9,
+            0x48, 31, 18, 17, 8, 27, 14, 13, 4,
+            0x44, 35, 22, 21, 12,
+            0x44, 20, 26, 25, 16,
+            0x44, 39, 30, 29, 24,
+            0x00,
+            0x88, 47, 38, 37, 32, 43, 34, 33, 28,
+            0x88, 44, 46, 45, 40, 51, 42, 41, 36,
+            0x1f, 63, 255, 255, 255, 255, 58, 56, 59, 54, 53, 52, 55, 50, 49, 48,
+            0x48, 67, 66, 65, 64, 61, 60, 62, 57,
+        ])?
+    } else if nc < 8 {
+        vlc(bits, &[
+            0x00,
+            0x00,
+            0x00,
+            0x88, 31, 27, 23, 19, 15, 10, 5, 0,
+            0x88, 21, 22, 17, 18, 13, 35, 14, 9,
+            0x88, 12, 30, 29, 8, 39, 26, 25, 4,
+            0x88, 28, 24, 38, 20, 43, 34, 33, 16,
+            0x88, 51, 46, 41, 36, 47, 42, 37, 32,
+            0x79, 53, 48, 54, 49, 44, 55, 50, 45, 40,
+            0x1d, 64, 67, 66, 65, 60, 63, 62, 61, 56, 59, 58, 57, 52,
+        ])?
+    } else {
+        let code = bits.bits(6)?;
+        if code > 63 { return Err(Error::Malformed); }
+        if code == 3 { 0 } else { code as u8 + 4 }
+    };
+    let count = symbol / 4;
+    let ones = symbol % 4;
+    if count > max_coeff || count > 16 || ones > count { return Err(Error::Malformed); }
+    Ok((count, ones))
+}
+
+// Tables 9-7 to 9-9. AC uses the 4x4 VLC but cannot fill the reserved DC slot.
+#[never_panics]
+fn total_zeros(bits: &mut Bits, count: u8, max_coeff: u8) -> Result<u8, Error> {
+    if count == max_coeff { return Ok(0); }
+    if max_coeff == 4 {
+        return match count {
+            1 => vlc(bits, &[0x11, 0, 0x11, 1, 0x02, 3, 2]),
+            2 => vlc(bits, &[0x11, 0, 0x02, 2, 1]),
+            3 => vlc(bits, &[0x02, 1, 0]),
+            _ => Err(Error::Malformed),
+        };
+    }
+    match count {
+        1 => vlc(bits, &[0x11, 0, 0x00, 0x22, 2, 1, 0x22, 4, 3, 0x22, 6, 5,
+                         0x22, 8, 7, 0x22, 10, 9, 0x22, 12, 11, 0x13, 15, 14, 13]),
+        2 => vlc(bits, &[0x00, 0x00, 0x35, 4, 3, 2, 1, 0, 0x24, 8, 7, 6, 5,
+                         0x22, 10, 9, 0x04, 14, 13, 12, 11]),
+        3 => vlc(bits, &[0x00, 0x00, 0x35, 7, 6, 3, 2, 1, 0x24, 8, 5, 4, 0,
+                         0x13, 12, 10, 9, 0x02, 13, 11]),
+        4 => vlc(bits, &[0x00, 0x00, 0x35, 8, 6, 5, 4, 1, 0x24, 9, 7, 3, 2, 0x04, 12, 11, 10, 0]),
+        5 => vlc(bits, &[0x00, 0x00, 0x35, 7, 6, 5, 4, 3, 0x15, 10, 8, 2, 1, 0, 0x02, 11, 9]),
+        6 => vlc(bits, &[0x00, 0x00, 0x17, 9, 7, 6, 5, 4, 3, 2, 0x11, 8, 0x11, 1, 0x02, 10, 0]),
+        7 => vlc(bits, &[0x00, 0x31, 5, 0x15, 8, 6, 4, 3, 2, 0x11, 7, 0x11, 1, 0x02, 9, 0]),
+        8 => vlc(bits, &[0x00, 0x22, 5, 4, 0x13, 7, 6, 3, 0x11, 1, 0x11, 2, 0x02, 8, 0]),
+        9 => vlc(bits, &[0x00, 0x13, 6, 4, 3, 0x11, 5, 0x11, 2, 0x11, 7, 0x02, 1, 0]),
+        10 => vlc(bits, &[0x00, 0x13, 5, 4, 3, 0x11, 2, 0x11, 6, 0x02, 1, 0]),
+        11 => vlc(bits, &[0x11, 4, 0x00, 0x13, 2, 3, 5, 0x02, 0, 1]),
+        12 => vlc(bits, &[0x11, 3, 0x11, 2, 0x11, 4, 0x02, 0, 1]),
+        13 => vlc(bits, &[0x11, 2, 0x11, 3, 0x02, 0, 1]),
+        14 => vlc(bits, &[0x11, 2, 0x02, 0, 1]),
+        15 => vlc(bits, &[0x02, 0, 1]),
+        _ => Err(Error::Malformed),
+    }
+}
+
+// Table 9-10. With more than six zeros left, decode a three-bit word
+// followed, only for 000, by the unary extension up to run 14.
+#[never_panics]
+fn run_before(bits: &mut Bits, zeros: u8) -> Result<u8, Error> {
+    match zeros {
+        0 => Ok(0),
+        1 => vlc(bits, &[0x02, 1, 0]),
+        2 => vlc(bits, &[0x11, 0, 0x02, 2, 1]),
+        3 => vlc(bits, &[0x00, 0x04, 3, 2, 1, 0]),
+        4 => vlc(bits, &[0x00, 0x13, 2, 1, 0, 0x02, 4, 3]),
+        5 => vlc(bits, &[0x00, 0x22, 1, 0, 0x04, 5, 4, 3, 2]),
+        6 => vlc(bits, &[0x00, 0x31, 0, 0x06, 1, 2, 4, 3, 6, 5]),
+        _ => vlc(bits, &[0x00, 0x00, 0x17, 6, 5, 4, 3, 2, 1, 0, 0x11, 7,
+                         0x11, 8, 0x11, 9, 0x11, 10, 0x11, 11, 0x11, 12, 0x11, 13, 0x11, 14]),
+    }
+}
+
+#[total]
+fn magnitude(code: u32) -> Result<u32, Error>
+    ensures {
+        (m : _) → result ≡ Ok m →
+        (0 < m) × (m ≤ 2528) × (m ≡ code / 2 + 1)
+    }
+{
+    if code > 5055 { return Err(Error::Unsupported); }
+    Ok(code / 2 + 1)
+}
+
+// The first non-trailing level skips ±1 unless all three signs were sent.
+// Baseline limits level_prefix to 15. This escape carries a 12-bit tail.
+#[never_panics]
+fn level(bits: &mut Bits, suffix: &mut u8, skip_one: bool) -> Result<i32, Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (pos 0 -ℤ pos 2528 ≤ℤ v) × (v ≤ℤ pos 2528) × (¬ (v ≡ pos 0))
+        × (0 < suffix.new) × (suffix.new ≤ 6)
+    }
+{
+    let s = *suffix;
+    if s > 6 { return Err(Error::Malformed); }
+    let mut prefix = 0u8;
+    while !bits.bit()? {
+        if prefix >= 15 { return Err(Error::Unsupported); }
+        prefix += 1;
+    }
+    let width = if prefix == 15 { 12 } else if prefix == 14 && s == 0 { 4 } else { s };
+    let tail = bits.bits(width)?;
+    if tail > 4095 { return Err(Error::Malformed); }
+    let base = (prefix as u32) << s;
+    let mut code = base + tail;
+    if prefix == 15 && s == 0 { code += 15; }
+    if skip_one { code += 2; }
+    let abs = magnitude(code)?;
+    let length = if s == 0 { 1 } else { s };
+    *suffix = if length < 6 && abs > (3u32 << (length - 1)) { length + 1 } else { length };
+    Ok(if code % 2 == 0 { abs as i32 } else { -(abs as i32) })
+}
+
+// The last nonzero still to place follows all remaining zeros and all
+// other remaining levels. Removing it and its run decreases that span
+// exactly by run + 1. AC-only blocks reserve position zero.
+#[total]
+fn place(max_coeff: u8, left: u8, zeros: &mut u8, run: u8) -> Result<usize, Error>
+    ensures {
+        (i : _) → result ≡ Ok i →
+        (i < 16) × (zeros.new + run ≡ zeros.old)
+        × (max_coeff ≡ 15 → (0 < i) × (i ≡ left + zeros.old))
+        × (¬ (max_coeff ≡ 15) → (i < max_coeff) × (i + 1 ≡ left + zeros.old))
+    }
+{
+    if max_coeff > 16 || left == 0 || left > max_coeff ||
+       *zeros > max_coeff - left || run > *zeros { return Err(Error::Malformed); }
+    let span = left + *zeros;
+    *zeros -= run;
+    Ok(if max_coeff == 15 { span as usize } else { (span - 1) as usize })
+}
+
+#[never_panics]
+fn decode(bits: &mut Bits, max_coeff: u8, nc: u8) -> Result<Block, Error>
+    ensures {
+        (b : _) → result ≡ Ok b → (b.count ≤ max_coeff) × (b.count ≤ 16)
+    }
+{
+    let (count, ones) = token(bits, max_coeff, nc)?;
+    let mut block = Block { levels: [0; 16], count };
+    if count == 0 { return Ok(block); }
+    let mut suffix = if count > 10 && ones < 3 { 1 } else { 0 };
+    let mut reverse = [0i32; 16];
+    for i in 0..count {
+        if i >= 16 { return Err(Error::Malformed); }
+        reverse[i as usize] = if i < ones {
+            if bits.bit()? { -1 } else { 1 }
+        } else {
+            level(bits, &mut suffix, i == ones && ones < 3)?
+        };
+    }
+    let mut zeros = total_zeros(bits, count, max_coeff)?;
+    if zeros > max_coeff - count { return Err(Error::Malformed); }
+    for i in 0..count {
+        if i >= count || i >= 16 { return Err(Error::Malformed); }
+        let left = count - i;
+        let run = if left == 1 { zeros } else { run_before(bits, zeros)? };
+        let at = place(max_coeff, left, &mut zeros, run)?;
+        block.levels[at] = reverse[i as usize];
+    }
+    Ok(block)
+}
+
+/// Decode one block from a slice ending at the exclusive bit offset end.
+/// The bytes may include the RBSP stop bit and padding. Commit the cursor
+/// only after checking the complete syntax against the slice data interval.
+#[never_panics]
+pub(crate) fn read(bits: &mut Bits, end: usize, max_coeff: u8, nc: u8) -> Result<Block, Error>
+    ensures {
+        (b : _) → result ≡ Ok b →
+        (b.count ≤ max_coeff) × (b.count ≤ 16)
+        × (bits.old.pos < bits.new.pos) × (bits.new.pos ≤ end)
+        × (bits.new.pos ≤ bits.old.pos + 638)
+    }
+    ensures { (e : _) → result ≡ Err e → bits.new.pos ≡ bits.old.pos }
+{
+    if bits.pos >= end || end > bits.bytes.len().checked_mul(8).ok_or(Error::Malformed)? {
+        return Err(Error::Malformed);
+    }
+    let mut cursor = Bits { bytes: bits.bytes, pos: bits.pos };
+    let block = decode(&mut cursor, max_coeff, nc)?;
+    if cursor.pos <= bits.pos || cursor.pos > end || cursor.pos - bits.pos > 638 {
+        return Err(Error::Malformed);
+    }
+    bits.pos = cursor.pos;
+    Ok(block)
+}

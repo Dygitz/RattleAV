@@ -1,0 +1,169 @@
+//! Inverse scaling and integer transforms for progressive 8-bit AVC 4:2:0.
+//! Inputs are scan-ordered CAVLC levels. All outputs use raster order.
+
+#[derive(Debug, Drop)]
+pub enum Error { Parameter, Range }
+
+#[total]
+fn narrow(x: i64) -> Result<i16, Error>
+    ensures { (v : _) → result ≡ Ok v → (v ≡ x) × (pos 0 -ℤ pos 32768 ≤ℤ x) × (x <ℤ pos 32768) }
+{
+    if x < -32768 || x > 32767 { return Err(Error::Range); }
+    Ok(x as i16)
+}
+
+/// Map a luma quantizer and a signed PPS offset to the chroma quantizer.
+#[total]
+pub fn chroma_qp(qp: u8, offset: i8) -> Result<u8, Error>
+    ensures { (q : _) → result ≡ Ok q → (q ≤ 39) × (qp ≤ 51) }
+{
+    if qp > 51 || offset < -12 || offset > 12 { return Err(Error::Parameter); }
+    let index = qp as i16 + offset as i16;
+    if index < 0 { return Ok(0); }
+    if index < 30 { return Ok(index as u8); }
+    if index > 51 { return Ok(39); }
+    let tail = [29u8,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39];
+    let q = tail[(index - 30) as usize];
+    if q > 39 { return Err(Error::Range); }
+    Ok(q)
+}
+
+// The two parities choose one of three inverse scaling factors per QP residue.
+// A flat scaling list cancels the standard's division by 16.
+#[total]
+fn factor(qp: u8, at: usize) -> Result<u16, Error>
+    ensures { (v : _) → result ≡ Ok v → (qp ≤ 51) × (at < 16) × (10 ≤ v) × (v ≤ 7424) }
+{
+    if qp > 51 || at >= 16 { return Err(Error::Parameter); }
+    let table = [10u16,13,16, 11,14,18, 13,16,20, 14,18,23, 16,20,25, 18,23,29];
+    let group = at % 2 + (at / 4) % 2;
+    let n = table[3 * (qp as usize % 6) + group];
+    let v = n << (qp / 6);
+    if v < 10 || v > 7424 { return Err(Error::Range); }
+    Ok(v)
+}
+
+#[total]
+fn scan(index: usize) -> Result<usize, Error>
+    ensures { (p : _) → result ≡ Ok p → (index < 16) × (p < 16) }
+{
+    if index >= 16 { return Err(Error::Parameter); }
+    let zigzag = [0usize,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15];
+    let p = zigzag[index];
+    if p >= 16 { return Err(Error::Range); }
+    Ok(p)
+}
+
+#[total]
+fn hadamard(a: i32, b: i32, c: i32, d: i32) -> [i64; 4] {
+    let ab = a as i64 + b as i64;
+    let cd = c as i64 + d as i64;
+    let left = a as i64 - b as i64;
+    let right = c as i64 - d as i64;
+    [ab + cd, ab - cd, left - right, left + right]
+}
+
+/// Intra16x16 DC. The 16 results are indexed by block row and column.
+#[never_panics]
+pub fn luma_dc(levels: &[i32; 16], qp: u8) -> Result<[i16; 16], Error> {
+    let scale = factor(qp, 0)? as i64;
+    let mut c = [0i16; 16];
+    for i in 0..16 { c[scan(i)?] = narrow(levels[i] as i64)?; }
+    let mut f = [0i32; 16];
+    for i in 0..4 {
+        let j = i * 4;
+        let r = hadamard(c[j] as i32, c[j+1] as i32, c[j+2] as i32, c[j+3] as i32);
+        for k in 0..4 {
+            if r[k] < -131072 || r[k] > 131072 { return Err(Error::Range); }
+            f[j+k] = r[k] as i32;
+        }
+    }
+    for i in 0..4 {
+        let col = hadamard(f[i], f[i+4], f[i+8], f[i+12]);
+        for k in 0..4 {
+            let sum = narrow(col[k])? as i64;
+            c[4*k+i] = narrow((sum * scale + 2) >> 2)?;
+        }
+    }
+    Ok(c)
+}
+
+/// One 2x2 DC block from Cb or Cr. Unlike luma, there is no rounding bias.
+#[never_panics]
+pub fn chroma_dc(levels: &[i32; 16], qp: u8) -> Result<[i16; 4], Error> {
+    if qp > 39 { return Err(Error::Parameter); }
+    let scale = factor(qp, 0)? as i64;
+    let a = narrow(levels[0] as i64)? as i32;
+    let b = narrow(levels[1] as i64)? as i32;
+    let c = narrow(levels[2] as i64)? as i32;
+    let d = narrow(levels[3] as i64)? as i32;
+    // This permutation gives the 2x2 row/column sign patterns in raster order:
+    // ++++, +-+-, ++--, +--+ for inputs [a,b,c,d].
+    let sums = hadamard(a, c, d, b);
+    let mut out = [0i16; 4];
+    for i in 0..4 {
+        out[i] = narrow((narrow(sums[i])? as i64 * scale) >> 1)?;
+    }
+    Ok(out)
+}
+
+// Apply the same butterfly across rows and then columns. Check both stages
+// before narrowing. Signed shifts round negative odd numbers down.
+#[total]
+fn line(a: i16, b: i16, c: i16, d: i16) -> Result<[i16; 4], Error> {
+    let even = narrow(a as i64 + c as i64)? as i64;
+    let diff = narrow(a as i64 - c as i64)? as i64;
+    let odd = narrow(((b as i64) >> 1) - d as i64)? as i64;
+    let sum = narrow(b as i64 + ((d as i64) >> 1))? as i64;
+    Ok([narrow(even + sum)?, narrow(diff + odd)?, narrow(diff - odd)?, narrow(even - sum)?])
+}
+
+#[total]
+fn rounded(h: i16) -> Result<i16, Error>
+    ensures { (r : _) → result ≡ Ok r → (pos 0 -ℤ pos 512 ≤ℤ r) × (r <ℤ pos 512) }
+{
+    if h > 32735 { return Err(Error::Range); }
+    Ok((h + 32) >> 6)
+}
+
+/// Use None for ordinary luma. For 15 AC coefficients, slot zero must be
+/// empty and dc must contain the separately transformed luma or chroma DC.
+#[never_panics]
+pub fn residual(levels: &[i32; 16], qp: u8, dc: Option<i16>) -> Result<[i16; 16], Error> {
+    let mut c = [0i16; 16];
+    for i in 0..16 {
+        let p = scan(i)?;
+        c[p] = narrow(levels[i] as i64 * factor(qp, p)? as i64)?;
+    }
+    if let Some(v) = dc {
+        if levels[0] != 0 { return Err(Error::Parameter); }
+        c[0] = v;
+    }
+    for i in 0..4 {
+        let j = 4*i;
+        let row = line(c[j], c[j+1], c[j+2], c[j+3])?;
+        for k in 0..4 { c[j+k] = row[k]; }
+    }
+    for i in 0..4 {
+        let col = line(c[i], c[i+4], c[i+8], c[i+12])?;
+        for k in 0..4 { c[i+4*k] = rounded(col[k])?; }
+    }
+    Ok(c)
+}
+
+#[total]
+fn clip(p: u8, r: i16) -> u8
+    ensures { pos p +ℤ r <ℤ pos 0 → result ≡ 0 }
+    ensures { pos 255 <ℤ pos p +ℤ r → result ≡ 255 }
+    ensures { pos 0 ≤ℤ pos p +ℤ r → pos p +ℤ r ≤ℤ pos 255 → pos result ≡ pos p +ℤ r }
+{
+    let v = p as i32 + r as i32;
+    if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 }
+}
+
+#[never_panics]
+pub fn reconstruct(prediction: &[u8; 16], delta: &[i16; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..16 { out[i] = clip(prediction[i], delta[i]); }
+    out
+}

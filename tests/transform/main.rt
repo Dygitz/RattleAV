@@ -1,0 +1,80 @@
+mod reader;
+mod boxes;
+mod avc;
+mod cavlc;
+mod transform;
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use transform::{Error, luma_dc, chroma_dc, chroma_qp, residual, reconstruct};
+
+#[never_panics]
+fn levels(row: &[u8]) -> Result<[i32; 16], Error> {
+    if row.len() != 86 { return Err(Error::Parameter); }
+    // The optional compressed field contains one block and RBSP trailing bits.
+    let n = row[3] as usize;
+    if n != 0 {
+        if n > 64 { return Err(Error::Parameter); }
+        let mut bits = avc::Bits { bytes: &row[22..22+n], pos: 0 };
+        let max = match row[0] {
+            0 | 2 => 16,
+            1 => 15,
+            3 => 4,
+            _ => return Err(Error::Parameter),
+        };
+        let block = cavlc::read(&mut bits, n * 8, max, row[2]).map_err(|_| Error::Parameter)?;
+        bits.trailing().map_err(|_| Error::Parameter)?;
+        return Ok(block.levels);
+    }
+    let mut values = [0i32; 16];
+    for i in 0..16 {
+        let p = 22 + i * 4;
+        values[i] = i32::from_le_bytes([row[p], row[p+1], row[p+2], row[p+3]]);
+    }
+    Ok(values)
+}
+
+#[never_panics]
+fn run(row: &[u8]) -> Result<[u8; 48], Error> {
+    if row.len() != 86 { return Err(Error::Parameter); }
+    let qp = row[1];
+    let values = levels(row)?;
+    let mut delta = [0i16; 16];
+    match row[0] {
+        0 => delta = residual(&values, qp, None)?,
+        1 => delta = residual(&values, qp, Some(i16::from_le_bytes([row[4], row[5]])))?,
+        2 => delta = luma_dc(&values, qp)?,
+        3 => delta[..4].copy_from_slice(&chroma_dc(&values, qp)?),
+        4 => delta[0] = chroma_qp(qp, i8::from_le_bytes([row[2]]))? as i16,
+        _ => return Err(Error::Parameter),
+    }
+    let mut pred = [0u8; 16];
+    pred.copy_from_slice(&row[6..22]);
+    let pixels = reconstruct(&pred, &delta);
+    let mut out = [0u8; 48];
+    for i in 0..16 {
+        let v = delta[i].to_le_bytes();
+        out[2*i] = v[0];
+        out[2*i+1] = v[1];
+        out[32+i] = pixels[i];
+    }
+    Ok(out)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(mut file) = File::open(path) else { return 3 };
+    let Ok(meta) = file.metadata() else { return 3 };
+    let n = meta.len();
+    if n == 0 || n % 86 != 0 || n > 86 * 16384 { return 4; }
+    let mut all = Vec::new();
+    for _ in 0..n/86 {
+        let mut row = [0u8; 86];
+        if file.read_exact(&mut row).is_err() { return 3; }
+        let Ok(out) = run(&row) else { return 4 };
+        all.extend_from_slice(&out);
+    }
+    if io::stdout().write_all(&all).is_err() { return 3; }
+    0
+}
