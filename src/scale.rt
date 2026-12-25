@@ -65,7 +65,7 @@ fn run_block(a: &[u8], b: &[u8], out: &mut [u8])
 }
 
 #[never_panics]
-fn row(a: &[u8], b: &[u8], out: &mut [u8], vector: bool)
+pub(crate) fn row(a: &[u8], b: &[u8], out: &mut [u8], vector: bool)
     requires { (length a.now ≡ length b.now) × (length out.old ≡ (length a.now + 1) / 2) }
 {
     // Only active bytes are visible here. A partial block takes the scalar path.

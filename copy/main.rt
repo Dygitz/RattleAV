@@ -14,6 +14,10 @@ mod writer;
 mod edit;
 mod join;
 mod layout;
+mod crop;
+mod scale;
+mod resize;
+mod color;
 mod wav;
 mod flac;
 mod fragments;
@@ -27,6 +31,7 @@ mod motion;
 mod deblock;
 mod picture;
 mod decode;
+mod filter;
 mod books;
 mod spectral;
 mod synthesis;
@@ -50,8 +55,10 @@ Usage: rattleav -i INPUT -ss START -to END -c copy OUTPUT\n\
 Trim one AVC track at exact decimal seconds from an IDR to a sample boundary.\n\
 Usage: rattleav -i FIRST -concat SECOND -c copy OUTPUT\n\
 Join two compatible video-only AVC MP4s in order, without re-encoding.\n\
-Usage: rattleav -i INPUT -map 0:N -c rawvideo OUTPUT\n\
-Decode Baseline H.264 to planar yuv420p and print one JSON timing record per frame.\n\
+Usage: rattleav -i INPUT -map 0:N -c rawvideo [-crop X:Y:W:H] [-scale W:H] [-rgb MATRIX:RANGE:SITING] [-scalar] OUTPUT\n\
+Decode Baseline H.264 to yuv420p or rgb24 with JSON frame timings. Crop before scaling.\n\
+Use an even origin. RGB requires bt601 or bt709, limited or full, center or left.\n\
+Example: -crop 4:2:320:180 -scale 160:90 -rgb bt709:limited:center. -scalar disables SIMD scaling.\n\
 Usage: rattleav -i INPUT -map 0:N -c pcm_s16le OUTPUT\n\
 Extract one MP4 AAC-LC stream to PCM16 WAV with gapless edits.\n\
 Usage: rattleav -i INPUT -c pcm_s16le OUTPUT\n\
@@ -84,7 +91,7 @@ enum Error {
 }
 
 #[derive(Drop)]
-enum Mode { Copy(Vec<u32>), Trim(u64, u64), Join(String), Raw(u32), Aac(u32), Pcm, Hls, Sync(u32, u32) }
+enum Mode { Copy(Vec<u32>), Trim(u64, u64), Join(String), Raw(u32, Option<filter::Options>), Aac(u32), Pcm, Hls, Sync(u32, u32) }
 
 #[derive(Drop)]
 struct Arguments {
@@ -205,11 +212,33 @@ fn options() -> Result<Option<Arguments>, Error> {
     }
     if flag == "-c" && codec == "rawvideo" {
         if indices.len() != 1 { return Err(Error::Usage("rawvideo requires one -map 0:N")); }
-        let output = args.next().ok_or(Error::Usage("missing video output"))?;
+        let mut opt = filter::Options { rect: None, size: None, rgb: None, scalar: false };
+        let mut output = args.next().ok_or(Error::Usage("missing video output"))?;
+        while output.starts_with('-') && output != "-" {
+            if output == "-crop" && opt.rect.is_none() {
+                let s = args.next().ok_or(Error::Usage("missing crop rectangle"))?;
+                opt.rect = Some(filter::rect(s.as_str())?);
+            } else if output == "-scale" && opt.size.is_none() {
+                let s = args.next().ok_or(Error::Usage("missing scale dimensions"))?;
+                opt.size = Some(filter::size(s.as_str())?);
+            } else if output == "-rgb" && opt.rgb.is_none() {
+                let s = args.next().ok_or(Error::Usage("missing RGB color settings"))?;
+                opt.rgb = Some(filter::rgb(s.as_str())?);
+            } else if output == "-scalar" && !opt.scalar {
+                opt.scalar = true;
+            } else {
+                return Err(Error::Usage("unknown or duplicate rawvideo option"));
+            }
+            output = args.next().ok_or(Error::Usage("missing video output"))?;
+        }
+        if opt.scalar && opt.size.is_none() { return Err(Error::Usage("-scalar requires -scale")); }
+        let filters = if opt.rect.is_some() || opt.size.is_some() || opt.rgb.is_some() {
+            Some(opt)
+        } else { None };
         if args.next().is_some() { return Err(Error::Usage("unexpected argument after video output")); }
         local(input.as_str())?;
         local(output.as_str())?;
-        return Ok(Some(Arguments { input, output, mode: Mode::Raw(indices[0]) }));
+        return Ok(Some(Arguments { input, output, mode: Mode::Raw(indices[0], filters) }));
     }
     let pcm = codec == "pcm_s16le";
     if flag != "-c" || (!pcm && codec != "copy") {
@@ -336,9 +365,9 @@ fn run(input: &str, output: &str, mode: Mode) -> Result<(), Error> {
         extract::write(&mut walker, index, &mut staged)?;
         return publish(&staged, output);
     }
-    if let Mode::Raw(index) = mode {
+    if let Mode::Raw(index, filters) = mode {
         let mut staged = stage(output)?;
-        decode::write(&mut walker, index, &mut staged, None)?;
+        decode::write(&mut walker, index, &mut staged, None, filters)?;
         return publish(&staged, output);
     }
     if let Mode::Hls = mode { return package::run(&mut walker, output); }

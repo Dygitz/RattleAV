@@ -153,6 +153,15 @@ file range. [CLI tests](../tests/test_decode.py) check the actual plane order,
 timestamps, frame hashes and failure paths. File writes, JSON formatting
 and Linux publication depend on the runtime and operating system.
 
+## Filtered video output
+
+The [pipeline](../copy/filter.rt) checks row bounds, proves the output
+area cap and checks each successful offset increment against the exact
+RGB24 or rounded-up YUV420 layout. The half-size path shares the SIMD
+lane proof with the Gray8 scaler. Dispatch equivalence, complete frame
+contents, timestamps and failed publication are [CLI tests](../tests/test_filter.py).
+See the [measurements](filters.md#measurements) for numerical error.
+
 ## Single-picture Annex B experiment
 
 The [intra decoder](intra.md) checks cursor progress, dimensions, rounded
