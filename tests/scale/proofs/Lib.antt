@@ -1,0 +1,72 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic
+from RattleGenerated.Prelude use ℕ, List, ◌*◌, ◌+◌, ◌%◌, ◌/◌, ◌<◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with
+from Rattle.core.specs.Numbers.Simd use u16, HasBytes
+from Rattle.scale.crate.needs use scale-pair-returns-goal, scale-block-returns-goal, scale-run_block-returns-goal
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_or, get_or-take, get_or-drop, get_or-replicate, get_or-map_same, drop, length, get_or-append
+from std.List use zip_with
+from std.Path use ap, sym, ◌∙◌
+
+lane : (f : ℕ → ℕ → ℕ) (x y z : List ℕ) (i : ℕ) →
+    length x ≡ 16 → length y ≡ 16 → z ≡ zip_with f x y → i < 16 →
+    get_or z i 0 ≡ f (get_or x i 0) (get_or y i 0)
+lane f x y z i a b same small =
+    ap (λ v. get_or v i 0) same ∙ get_or-zip_with f x y i 0 0 0 (omega (small, a)) (omega (small, b))
+
+-- The two bytes belonging to a little-endian lane.
+bytes : (v input : List ℕ) (i : ℕ) → i < 16 → HasBytes 2 16 v input →
+    (get_or input (2 * i) 0 ≡ get_or v i 0 % 256) ×
+    (get_or input (2 * i + 1) 0 ≡ get_or v i 0 / 256 % 256)
+bytes v input i small has =
+    let start = 2 * i in
+    let pair = has i small in
+    let move : start ≡ start + 0 = omega only in
+    (ap (λ k. get_or input k 0) move ∙ sym (get_or-drop start input 0 0) ∙ sym (get_or-take 2 (drop start input) 0 0 (omega only))
+       ∙ ap (λ v. get_or v 0 0) pair,
+     sym (get_or-drop start input 1 0) ∙ sym (get_or-take 2 (drop start input) 1 0 (omega only))
+       ∙ ap (λ v. get_or v 1 0) pair)
+
+pub scale-pair-returns {𝓁} : scale-pair-returns-goal {𝓁}
+scale-pair-returns it i h =
+    let w = it.from_le_bytes-words in
+    let low = lane u16.and w.result it.splat.result it.bitand.result i w.range-length
+          it.splat.range-length it.bitand.ensures.value h in
+    let high = lane u16.shr w.result it.splat-2.result it.shr.result i w.range-length
+          it.splat-2.range-length it.shr.ensures.value h in
+    let both = lane u16.add it.bitand.result it.shr.result it.add.result i
+          it.bitand.range-length it.shr.range-length it.add.ensures.value h in
+    let pair = bytes w.result it.args.input i h w.ensures.value in
+    let mask = ap (λ v. get_or v i 0) it.splat.ensures.value ∙ get_or-replicate 255 0 16 h in
+    let shift = ap (λ v. get_or v i 0) it.splat-2.ensures.value ∙ get_or-replicate 8 0 16 h in
+    let lo = rw mask at low in
+    let hi = rw shift at high in
+    omega only (pair, lo, hi, both, w.range-lanes i h, bit_and-two-pow-sub-one 8 (get_or w.result i 0))
+
+pub scale-block-returns {𝓁} : scale-block-returns-goal {𝓁}
+scale-block-returns it i h =
+    let first = lane u16.add it.pair.result it.pair-2.result it.add.result i
+          it.pair.range-length it.pair-2.range-length it.add.ensures.value h in
+    let plus = lane u16.add it.add.result it.splat.result it.add-2.result i
+          it.add.range-length it.splat.range-length it.add-2.ensures.value h in
+    let div = lane u16.shr it.add-2.result it.splat-2.result it.shr.result i
+          it.add-2.range-length it.splat-2.range-length it.shr.ensures.value h in
+    let cast = ap (λ v. get_or v i 0) it.cast.ensures.value
+          ∙ get_or-map_same it.shr.result 0 i (λ n. n % 256) (omega only (h, it.shr.range-length)) in
+    let bias = ap (λ v. get_or v i 0) it.splat.ensures.value ∙ get_or-replicate 2 0 16 h in
+    let shift = ap (λ v. get_or v i 0) it.splat-2.ensures.value ∙ get_or-replicate 2 0 16 h in
+    let biased = rw bias at plus in
+    let divided = rw shift at div in
+    omega only (first, biased, divided, cast, it.pair.ensures.value i h, it.pair-2.ensures.value i h,
+      it.ranges.a-lanes (2 * i) (omega h), it.ranges.a-lanes (2 * i + 1) (omega h),
+      it.ranges.b-lanes (2 * i) (omega h), it.ranges.b-lanes (2 * i + 1) (omega h))
+
+
+pub scale-run_block-returns {𝓁} : scale-run_block-returns-goal {𝓁}
+scale-run_block-returns it i h =
+    ap (λ v. get_or v i 0) (it.end-out ∙ it.copy_to_slice.ensures.value)
+    ∙ get_or-append it.block.result _ 0 i (omega only (h, it.block.range-length))
+    ∙ it.block.ensures.value i h
+    ∙ grind only (it.from_slice.ensures.value, it.from_slice-2.ensures.value, get_or-take, h)
