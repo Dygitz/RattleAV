@@ -1,4 +1,4 @@
-//! Copy MP4 tracks, package fragmented MP4 as HLS or decode FLAC to WAV.
+//! Copy and package MP4 tracks, decode H.264 to YUV or convert FLAC to WAV.
 mod reader;
 mod boxes;
 mod movie;
@@ -19,6 +19,14 @@ mod flac;
 mod fragments;
 mod hls;
 mod package;
+mod access;
+mod cavlc;
+mod transform;
+mod predict;
+mod motion;
+mod deblock;
+mod picture;
+mod decode;
 
 ghost { from Rattle.std.specs.System.Linux use ends_at_first_zero };
 
@@ -36,6 +44,8 @@ Usage: rattleav -i INPUT -ss START -to END -c copy OUTPUT\n\
 Trim one AVC track at exact decimal seconds from an IDR to a sample boundary.\n\
 Usage: rattleav -i FIRST -concat SECOND -c copy OUTPUT\n\
 Join two compatible video-only AVC MP4s in order, without re-encoding.\n\
+Usage: rattleav -i INPUT -map 0:N -c rawvideo OUTPUT\n\
+Decode Baseline H.264 to planar yuv420p and print one JSON timing record per frame.\n\
 Usage: rattleav -i INPUT -c pcm_s16le OUTPUT\n\
 Decode 16-bit mono or stereo FLAC with constant or verbatim subframes to WAV.\n\
 Usage: rattleav -i INPUT -c copy -f hls DIRECTORY\n\
@@ -56,13 +66,14 @@ enum Error {
     Usage(&'static str),
     Io(&'static str),
     Unsupported(&'static str),
+    Video,
     Writer(writer::Error),
     Flac(flac::Error),
     Hls(fragments::Error),
 }
 
 #[derive(Drop)]
-enum Mode { Copy(Vec<u32>), Trim(u64, u64), Join(String), Pcm, Hls }
+enum Mode { Copy(Vec<u32>), Trim(u64, u64), Join(String), Raw(u32), Pcm, Hls }
 
 #[derive(Drop)]
 struct Arguments {
@@ -170,13 +181,21 @@ fn options() -> Result<Option<Arguments>, Error> {
         flag = args.next().ok_or(Error::Usage("missing -c CODEC"))?;
     }
     let codec = args.next().ok_or(Error::Usage("missing codec"))?;
+    if flag == "-c" && codec == "rawvideo" {
+        if indices.len() != 1 { return Err(Error::Usage("rawvideo requires one -map 0:N")); }
+        let output = args.next().ok_or(Error::Usage("missing video output"))?;
+        if args.next().is_some() { return Err(Error::Usage("unexpected argument after video output")); }
+        local(input.as_str())?;
+        local(output.as_str())?;
+        return Ok(Some(Arguments { input, output, mode: Mode::Raw(indices[0]) }));
+    }
     let pcm = codec == "pcm_s16le";
     if flag != "-c" || (!pcm && codec != "copy") {
-        return Err(Error::Usage("expected -c copy or -c pcm_s16le"));
+        return Err(Error::Usage("expected -c copy, -c rawvideo or -c pcm_s16le"));
     }
     let output = args.next().ok_or(Error::Usage("missing output"))?;
     if !indices.is_empty() && (pcm || output == "-f") {
-        return Err(Error::Usage("-map requires ordinary MP4 stream copy"));
+        return Err(Error::Usage("-map requires ordinary MP4 stream copy or rawvideo"));
     }
     let (output, mode) = if output == "-f" && !pcm {
         let format = args.next().ok_or(Error::Usage("missing format"))?;
@@ -280,6 +299,11 @@ fn run(input: &str, output: &str, mode: Mode) -> Result<(), Error> {
     }
     if let Mode::Pcm = mode { return convert_flac(file, len, output); }
     let mut walker = Walker::new(file).map_err(|_| Error::Io("cannot determine input size"))?;
+    if let Mode::Raw(index) = mode {
+        let mut staged = stage(output)?;
+        decode::write(&mut walker, index, &mut staged)?;
+        return publish(&staged, output);
+    }
     if let Mode::Hls = mode { return package::run(&mut walker, output); }
     if let Mode::Join(path) = mode {
         let (file, _) = open_input(path.as_str())?;
@@ -326,6 +350,7 @@ fn main() -> u8 {
     use writer::Error as W;
     use fragments::Error as H;
     let (code, kind, note) = match error {
+        Error::Video => (4, "malformed", "invalid AVC picture or access unit"),
         Error::Usage(s) => (2, "usage", s),
         Error::Io(s) => (3, "io", s),
         Error::Unsupported(s) => (5, "unsupported", s),

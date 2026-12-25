@@ -14,7 +14,7 @@ build/rattleav -i fixtures/generated/pair-end.mp4 -c copy build/both.mp4
 build/rattleprobe -show_streams build/both.mp4
 ```
 
-Use `-i INPUT -c copy OUTPUT` to copy all tracks in movie order. The CLI also accepts standalone `--help`, [AVC trimming](trim.md), [joining two clips](join.md), [HLS packaging](hls.md) and [FLAC conversion](flac.md). Both paths must be local UTF-8 paths. Use `./-input.mp4` for a name starting with a dash. The runtime needs no FFmpeg installation. There is no overwrite flag or encoder.
+Use `-i INPUT -c copy OUTPUT` to copy all tracks in movie order. The CLI also accepts standalone `--help`, [AVC trimming](trim.md), [joining two clips](join.md), [HLS packaging](hls.md), [H.264 decoding](decode.md) and [FLAC conversion](flac.md). Both paths must be local UTF-8 paths. Use `./-input.mp4` for a name starting with a dash. The runtime needs no FFmpeg installation. There is no overwrite flag or encoder.
 
 ## Select tracks
 
@@ -36,8 +36,8 @@ retained duration makes the new movie duration unknown. Each track keeps
 its edit list, timestamps, sample bytes and codec configuration.
 
 Selectors must be distinct, in range and explicit. Wildcards, stream
-types and negative indices are unsupported. Mapping is available only
-for ordinary MP4 stream copy. All source track headers must parse, even
+types and negative indices are unsupported. Only ordinary MP4 copy accepts multiple
+maps. Raw video decoding requires exactly one map. All source track headers must parse, even
 when selecting a subset. Codec and sample tables are checked only on
 the requested tracks. An omitted audio or video track may therefore use
 an unsupported codec, but a subtitle handler still rejects the file.
