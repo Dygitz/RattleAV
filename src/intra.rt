@@ -1,7 +1,7 @@
 //! One small Baseline IDR from an Annex B access unit. See docs/intra.md.
 use crate::avc::{unescape, Bits, Error};
 use crate::layout;
-ghost { from native.List use set };
+ghost { from native.List use set, get_elem? };
 
 pub const LIMIT: usize = 65536;
 
@@ -170,9 +170,30 @@ fn offset(stride: usize, x: usize, y: usize, len: usize) -> Result<usize, Error>
     Ok(i)
 }
 
+// Both search and reconstruction read this exact sample. The caller passes
+// a plane-space macroblock origin, never an offset within the current row.
 #[total]
-fn read(data: &[u8], stride: usize, x: usize, y: usize) -> Result<u8, Error> {
-    Ok(data[offset(stride, x, y, data.len())?])
+fn edge(data: &[u8], stride: usize, x: usize, y: usize, side: usize, i: usize, top: bool)
+    -> Result<u8, Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (i < side) × (x + side ≤ stride)
+        × (top ≡ true → (0 < y) × ((y - 1) * stride + x + i < length data.now)
+            × (get_elem? data.now ((y - 1) * stride + (x + i)) ≡ Some v))
+        × (top ≡ false → (0 < x) × ((y + i) * stride + (x - 1) < length data.now)
+            × (get_elem? data.now ((y + i) * stride + (x - 1)) ≡ Some v))
+    }
+{
+    if i >= side || side > 16 || x > stride || side > stride - x || y >= 128 {
+        return Err(Error::Malformed);
+    }
+    if top {
+        if y == 0 { return Err(Error::Malformed); }
+        Ok(data[offset(stride, x + i, y - 1, data.len())?])
+    } else {
+        if x == 0 { return Err(Error::Malformed); }
+        Ok(data[offset(stride, x - 1, y + i, data.len())?])
+    }
 }
 
 #[total]
@@ -208,16 +229,32 @@ pub(crate) fn dc(data: &[u8], stride: usize, x: usize, y: usize, dx: usize, dy: 
 {
     if x >= 128 || y >= 128 || dx >= 16 || dy >= 16 { return Err(Error::Malformed); }
     let side = if luma { 16 } else { 4 };
+    let span = if luma { 16 } else { 8 };
     let top = y > 0 && (luma || x == 0 || dy == 0 || dx != 0);
     let left = x > 0 && (luma || y == 0 || dx == 0 || dy != 0);
     let mut sum = 0u16;
     for i in 0..side {
         if sum > 8160 { return Err(Error::Malformed); }
-        if top && y > 0 { sum += read(data, stride, x + dx + i, y - 1)? as u16; }
-        if left && x > 0 { sum += read(data, stride, x - 1, y + dy + i)? as u16; }
+        if top && y > 0 { sum += edge(data, stride, x, y, span, dx + i, true)? as u16; }
+        if left && x > 0 { sum += edge(data, stride, x, y, span, dy + i, false)? as u16; }
     }
     let n = (if top { side } else { 0 }) + (if left { side } else { 0 });
     rounded(sum, n as u16)
+}
+
+/// H.264 mode numbering. Only the reconstructed top and left are visible.
+#[never_panics]
+pub(crate) fn predictor(data: &[u8], stride: usize, x: usize, y: usize, dx: usize,
+                        dy: usize, luma: bool, mode: u8) -> Result<u8, Error> {
+    let side = if luma { 16 } else { 8 };
+    if dx >= side || dy >= side || mode > 2 { return Err(Error::Malformed); }
+    if mode == 1 { return edge(data, stride, x, y, side, dy, false); }
+    if mode == (if luma { 0 } else { 2 }) {
+        return edge(data, stride, x, y, side, dx, true);
+    }
+    let a = if luma { 0 } else { dx / 4 * 4 };
+    let b = if luma { 0 } else { dy / 4 * 4 };
+    dc(data, stride, x, y, a, b, luma)
 }
 
 #[never_panics]
@@ -240,37 +277,33 @@ fn paint(data: &mut [u8], stride: usize, col: usize, row: usize, component: usiz
             }
         }
         Block::Predicted(kind, chroma, residual) => {
-            // Normalize the two syntax tables to vertical=1, horizontal=2, DC=3.
-            let mode = if luma { *kind } else {
-                match *chroma { 1 => 2, 2 => 1, _ => 3 }
-            };
+            if *kind < 1 || *kind > 3 || *chroma > 2 { return Err(Error::Malformed); }
+            let mode = if luma { (*kind - 1) as u8 } else { *chroma as u8 };
             let delta = if luma { *residual } else { Dc::Zero };
-            let mut means = [128u8; 4];
-            if mode == 3 {
-                means[0] = dc(data, stride, x, y, 0, 0, luma)?;
-                if !luma {
-                    means[1] = dc(data, stride, x, y, 4, 0, false)?;
-                    means[2] = dc(data, stride, x, y, 0, 4, false)?;
-                    means[3] = dc(data, stride, x, y, 4, 4, false)?;
-                }
-            }
             for j in 0..side {
                 for i in 0..side {
-                    let prediction = match mode {
-                        1 if y > 0 => read(data, stride, x + i, y - 1)?,
-                        2 if x > 0 => read(data, stride, x - 1, y + j)?,
-                        3 => {
-                            let k = if luma { 0 } else { (j / 4) * 2 + i / 4 };
-                            *means.get(k).ok_or(Error::Malformed)?
-                        }
-                        _ => return Err(Error::Malformed),
-                    };
+                    let prediction = predictor(data, stride, x, y, i, j, luma, mode)?;
                     put(data, stride, x + i, y + j, clip(prediction, delta))?;
                 }
             }
         }
     }
     Ok(())
+}
+
+// Commit the exact syntax choice through the decoder's own paint path.
+// A zero coefficient is 0, a positive one 1, and a negative one 2.
+#[never_panics]
+pub(crate) fn commit(y: &mut [u8], cb: &mut [u8], cr: &mut [u8], w: usize,
+                     col: usize, row: usize, ym: u8, cm: u8, coeff: u8) -> Result<(), Error> {
+    let delta = match coeff {
+        0 => Dc::Zero, 1 => Dc::Plus, 2 => Dc::Minus,
+        _ => return Err(Error::Malformed),
+    };
+    let block = Block::Predicted(ym as u32 + 1, cm as u32, delta);
+    paint(y, w, col, row, 0, &block)?;
+    paint(cb, w/2, col, row, 1, &block)?;
+    paint(cr, w/2, col, row, 2, &block)
 }
 
 #[never_panics]

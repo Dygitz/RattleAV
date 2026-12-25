@@ -2,21 +2,21 @@
 use crate::{intra, avc::Error};
 
 #[derive(Clone, Copy)]
-pub enum Mode { Pcm, Adaptive }
+pub enum Mode { Pcm, Adaptive, Directional, Exact }
 
 #[derive(Drop)]
-struct Bits {
-    rbsp: Vec<u8>,
-    current: u8,
-    used: u8,
+pub(crate) struct Bits {
+    pub(crate) rbsp: Vec<u8>,
+    pub(crate) current: u8,
+    pub(crate) used: u8,
 }
 
 impl Bits {
     #[never_panics]
-    fn new() -> Bits { Bits { rbsp: Vec::new(), current: 0, used: 0 } }
+    pub(crate) fn new() -> Bits { Bits { rbsp: Vec::new(), current: 0, used: 0 } }
 
     #[never_panics]
-    fn bit(&mut self, value: bool) {
+    pub(crate) fn bit(&mut self, value: bool) {
         self.current = (self.current << 1) | (value as u8);
         self.used = self.used.saturating_add(1);
         if self.used == 8 {
@@ -27,7 +27,7 @@ impl Bits {
     }
 
     #[never_panics]
-    fn bits(&mut self, value: u16, width: u32) {
+    pub(crate) fn bits(&mut self, value: u16, width: u32) {
         let mut n = width.min(16);
         while n > 0 && n <= 16 {
             n -= 1;
@@ -35,9 +35,9 @@ impl Bits {
         }
     }
 
-    // All syntax elements here are at most 43.
+    // The largest u8 code number needs nine significant bits.
     #[never_panics]
-    fn ue(&mut self, value: u8) {
+    pub(crate) fn ue(&mut self, value: u8) {
         let code = value as u16 + 1;
         let n = 16 - code.leading_zeros();
         self.bits(0, n - 1);
@@ -45,7 +45,7 @@ impl Bits {
     }
 
     #[never_panics]
-    fn align(&mut self) {
+    pub(crate) fn align(&mut self) {
         if self.used > 0 && self.used < 8 {
             self.rbsp.push(self.current << (8 - self.used));
             self.current = 0;
@@ -54,7 +54,7 @@ impl Bits {
     }
 
     #[never_panics]
-    fn nal(&mut self, output: &mut Vec<u8>, header: u8) {
+    pub(crate) fn nal(&mut self, output: &mut Vec<u8>, header: u8) {
         self.bit(true);
         self.align();
         output.extend_from_slice(&[0, 0, 0, 1, header]);
@@ -71,8 +71,15 @@ impl Bits {
 }
 
 #[never_panics]
-fn headers(out: &mut Vec<u8>, cols: u8, rows: u8)
+pub(crate) fn headers(out: &mut Vec<u8>, cols: u8, rows: u8)
     requires { (0 < cols) × (0 < rows) }
+{
+    headers_qp(out, cols, rows, 48);
+}
+
+#[never_panics]
+pub(crate) fn headers_qp(out: &mut Vec<u8>, cols: u8, rows: u8, qp: u8)
+    requires { (0 < cols) × (0 < rows) × (qp ≤ 51) }
 {
     let mut s = Bits::new();
     s.bits(0x42c0, 16); // Constrained Baseline
@@ -85,7 +92,7 @@ fn headers(out: &mut Vec<u8>, cols: u8, rows: u8)
     let mut p = Bits::new();
     p.ue(0); p.ue(0); p.bits(0, 2);
     p.ue(0); p.ue(0); p.ue(0); p.bits(0, 3);
-    p.ue(43); // se(+22), so initial QP = 48
+    p.ue(if qp > 26 { 2 * (qp - 26) - 1 } else { 2 * (26 - qp) });
     p.ue(0); p.ue(0); p.bits(4, 3);
     p.nal(out, 0x68);
 }
@@ -191,8 +198,116 @@ fn predict(y: &mut [u8], cb: &mut [u8], cr: &mut [u8], w: usize, x: usize, z: us
     Ok(Some(coeff))
 }
 
+// Counts are per frame. Slots 0..2 are luma syntax modes, 3..5 chroma,
+// and 6 is I_PCM. SSE sums include rejected candidates, in sample units².
+#[derive(Clone, Copy)]
+pub struct Cost {
+    pub tried: u64,
+    pub viable: u64,
+    pub sse: u64,
+    pub chosen: u64,
+}
+
+pub const EMPTY: Cost = Cost { tried: 0, viable: 0, sse: 0, chosen: 0 };
+
+#[derive(Clone, Copy)]
+struct Score { sum: u32, peak: u8 }
+
+impl Score {
+    #[total]
+    fn add(&mut self, actual: u8, prediction: u8) -> Result<(), Error>
+        ensures { result ≡ Ok tt → self.new.sum ≤ self.old.sum + 65025 }
+    {
+        let d = actual.abs_diff(prediction);
+        self.peak = self.peak.max(d);
+        self.sum = self.sum.checked_add(d as u32 * d as u32).ok_or(Error::Malformed)?;
+        Ok(())
+    }
+}
+
 #[never_panics]
-fn pcm(out: &mut Vec<u8>, plane: &[u8], stride: usize, col: usize, row: usize, side: usize)
+fn measure(data: &[u8], stride: usize, x: usize, y: usize, luma: bool,
+           mode: u8, scores: &mut [Score; 3]) -> Result<(), Error> {
+    let side = if luma { 16 } else { 8 };
+    if x >= 128 || y >= 128 || stride > 128 { return Err(Error::Malformed); }
+    for j in 0..side {
+        for i in 0..side {
+            let actual = *data.get((y + j) * stride + x + i).ok_or(Error::Malformed)?;
+            let p = intra::predictor(data, stride, x, y, i, j, luma, mode)?;
+            scores[0].add(actual, p)?;
+            if luma {
+                scores[1].add(actual, p.saturating_add(10))?;
+                scores[2].add(actual, p.saturating_sub(10))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn record(stat: &mut Cost, score: Score, limit: u8) -> Result<(), Error> {
+    stat.tried = stat.tried.checked_add(1).ok_or(Error::Malformed)?;
+    stat.sse = stat.sse.checked_add(score.sum as u64).ok_or(Error::Malformed)?;
+    if score.peak <= limit {
+        stat.viable = stat.viable.checked_add(1).ok_or(Error::Malformed)?;
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn chosen(stat: &mut Cost) -> Result<(), Error> {
+    stat.chosen = stat.chosen.checked_add(1).ok_or(Error::Malformed)?;
+    Ok(())
+}
+
+// The per-sample gate factors by component. Select luma and the paired
+// chroma planes independently, but commit only if BOTH choices pass.
+#[never_panics]
+fn search(y: &mut [u8], cb: &mut [u8], cr: &mut [u8], w: usize, col: usize, row: usize,
+          limit: u8, costs: &mut [Cost; 7]) -> Result<Option<(u8, u8, u8)>, Error> {
+    if col >= 8 || row >= 8 { return Err(Error::Malformed); }
+    let empty = Score { sum: 0, peak: 0 };
+    let mut best_y = u32::MAX;
+    let mut best_c = u32::MAX;
+    let (mut ym, mut cm, mut coeff) = (2u8, 0u8, 0u8);
+    for mode in [2u8, 1, 0] {
+        if mode > 2 { return Err(Error::Malformed); }
+        if (mode == 1 && col == 0) || (mode == 0 && row == 0) { continue; }
+        let mut scores = [empty; 3];
+        measure(y, w, col*16, row*16, true, mode, &mut scores)?;
+        for i in 0..3 {
+            let score = scores[i];
+            record(&mut costs[mode as usize], score, limit)?;
+            if score.peak <= limit && score.sum < best_y {
+                ym = mode;
+                coeff = i as u8;
+                best_y = score.sum;
+            }
+        }
+        let m = 2 - mode;
+        let mut pair = [empty; 3];
+        measure(cb, w/2, col*8, row*8, false, m, &mut pair)?;
+        measure(cr, w/2, col*8, row*8, false, m, &mut pair)?;
+        record(&mut costs[3 + m as usize], pair[0], limit)?;
+        if pair[0].peak <= limit && pair[0].sum < best_c {
+            cm = m;
+            best_c = pair[0].sum;
+        }
+    }
+    record(&mut costs[6], empty, limit)?;
+    if best_y == u32::MAX || best_c == u32::MAX {
+        chosen(&mut costs[6])?;
+        return Ok(None);
+    }
+    if ym > 2 || cm > 2 { return Err(Error::Malformed); }
+    chosen(&mut costs[ym as usize])?;
+    chosen(&mut costs[3 + cm as usize])?;
+    intra::commit(y, cb, cr, w, col, row, ym, cm, coeff)?;
+    Ok(Some((ym, cm, coeff)))
+}
+
+#[never_panics]
+pub(crate) fn pcm(out: &mut Vec<u8>, plane: &[u8], stride: usize, col: usize, row: usize, side: usize)
     -> Result<(), Error>
 {
     if stride > 128 || col >= 8 || row >= 8 || side > 16 { return Err(Error::Malformed); }
@@ -205,8 +320,10 @@ fn pcm(out: &mut Vec<u8>, plane: &[u8], stride: usize, col: usize, row: usize, s
 }
 
 #[never_panics]
-fn predicted(b: &mut Bits, coeff: u8, wide: bool) {
-    b.ue(3); b.ue(0); b.ue(0); // luma DC, chroma DC and mb_qp_delta
+fn predicted(b: &mut Bits, ym: u8, cm: u8, coeff: u8, wide: bool)
+    requires { ym ≤ 2 }
+{
+    b.ue(ym + 1); b.ue(cm); b.ue(0);
     if coeff == 0 {
         if wide { b.bits(3, 6); } else { b.bit(true); }
     } else {
@@ -226,8 +343,24 @@ pub fn encode(input: &[u8], width: usize, height: usize, mode: Mode) -> Result<V
         × (length v ≤ 65536)
     }
 {
+    let mut costs = [EMPTY; 7];
+    encode_with_costs(input, width, height, mode, &mut costs)
+}
+
+#[never_panics]
+pub fn encode_with_costs(input: &[u8], width: usize, height: usize, mode: Mode,
+                         costs: &mut [Cost; 7]) -> Result<Vec<u8>, Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (0 < width) × (width ≤ 128) × (0 < height) × (height ≤ 128)
+        × (width % 16 ≡ 0) × (height % 16 ≡ 0)
+        × (length input.now ≡ width * height + width * height / 2)
+        × (length v ≤ 65536)
+    }
+{
     if width == 0 || height == 0 || width > 128 || height > 128
         || width % 16 != 0 || height % 16 != 0 { return Err(Error::Unsupported); }
+    *costs = [EMPTY; 7];
     let cols = width / 16;
     let rows = height / 16;
     let n = width * height;
@@ -246,11 +379,17 @@ pub fn encode(input: &[u8], width: usize, height: usize, mode: Mode) -> Result<V
             let k = row * cols + col;
             let choice = match mode {
                 Mode::Pcm => None,
-                Mode::Adaptive => predict(y, cb, cr, width, col * 16, row * 16)?,
+                Mode::Adaptive => match predict(y, cb, cr, width, col * 16, row * 16)? {
+                    Some(c) => Some((2, 0, c)),
+                    None => None,
+                },
+                Mode::Directional => search(y, cb, cr, width, col, row, 8, costs)?,
+                Mode::Exact => search(y, cb, cr, width, col, row, 0, costs)?,
             };
-            if let Some(coeff) = choice {
+            if let Some((ym, cm, coeff)) = choice {
+                if ym > 2 { return Err(Error::Malformed); }
                 let wide = (col > 0 && k > 0 && raw[k - 1]) || (row > 0 && k >= cols && raw[k - cols]);
-                predicted(&mut b, coeff, wide);
+                predicted(&mut b, ym, cm, coeff, wide);
             } else {
                 raw[k] = true;
                 b.ue(25); b.align();

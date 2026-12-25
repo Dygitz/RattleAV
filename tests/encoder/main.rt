@@ -32,11 +32,20 @@ fn main() -> u8 {
     let mode = match m.as_str() {
         "pcm" => encoder::Mode::Pcm,
         "adaptive" => encoder::Mode::Adaptive,
+        "directional" | "stats" => encoder::Mode::Directional,
+        "exact" | "exact-stats" => encoder::Mode::Exact,
         _ => return 2,
     };
     let Ok(data) = std::fs::read(path) else { return 3 };
     for i in 0..count {
-        let Ok(encoded) = encoder::encode(&data, width, height, mode) else { return 4 };
+        let mut costs = [encoder::EMPTY; 7];
+        let Ok(encoded) = encoder::encode_with_costs(&data, width, height, mode, &mut costs)
+            else { return 4 };
+        if i + 1 == count && (m == "stats" || m == "exact-stats") {
+            for c in costs {
+                eprintln!("{} {} {} {}", c.tried, c.viable, c.sse, c.chosen);
+            }
+        }
         if i + 1 == count && io::stdout().write_all(&encoded).is_err() { return 3; }
     }
     0

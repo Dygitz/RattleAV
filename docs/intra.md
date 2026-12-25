@@ -65,9 +65,9 @@ A macroblock at column `c` and row `r` starts at (16c, 16r) in Y and
 The verifier checks NAL cursor progress, dimension bounds, rounded means
 on success, exact saturated correction and the offset and contents of a
 single plane update. A successful decode returns the declared plane lengths.
-The next proof obligation is to show that raster traversal writes every
-coordinate exactly once and that every predictor reads the intended
-previously reconstructed edge. Bitstream interpretation, CAVLC table
+The [shared edge proof](encoder.md#verification) covers neighbor reads
+given agreement on the previously reconstructed region. Proving that
+traversal writes every coordinate exactly once remains open. Bitstream interpretation, CAVLC table
 selection and equivalence to a full decoder remain test claims.
 
 ## Independent checks

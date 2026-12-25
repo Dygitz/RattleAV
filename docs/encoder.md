@@ -27,13 +27,31 @@ buffer model, time the pictures, or create a continuous video stream.
   sample in the proposed Y, Cb or Cr block differs from the source by more
   than 8. The error threshold fixes a quality limit without setting a target bitrate.
 
+- `Mode::Exact` tries DC, horizontal and vertical prediction, in that
+  order, skipping unavailable directions. It requires zero error.
+- `Mode::Directional` runs the same search with an eight-unit maximum
+  absolute error for every sample in every plane.
+
+Both searches minimize squared error among candidates meeting the limit.
+They try luma levels 0, +1 and −1 in each direction and choose one chroma
+mode for Cb and Cr together with no correction. Ties keep the first
+choice. If either part fails, the entire macroblock uses PCM.
+
+Pass a mutable array of seven `Cost` values as the last argument to
+`encode_with_costs` to collect search statistics. The slots are vertical,
+horizontal and DC for Y, then DC, horizontal and vertical for paired chroma,
+then PCM. Each records trials, trials within the limit, total squared error
+over all trials and the number selected. Each available luma mode gets
+three trials. PCM is always viable at zero distortion. The two original
+modes leave the search counters at zero.
+
 The encoder initializes the reconstruction buffer with the source samples.
 It reads the unmodified current block and the reconstructed top and left
 edges. A predicted block replaces its source samples only after the entire
 candidate passes. On a fallback the source samples remain intact. This
 prevents drift when one block's approximation feeds the next prediction.
 
-## Transform and mode choice
+## Adaptive DC transform and mode choice
 
 Only the constant component of each 4 × 4 integer transform contributes.
 Its weights are all one. The encoder adds four row sums for each subblock,
@@ -67,6 +85,15 @@ that the traversal visits each sample once or that the serialized bits
 reconstruct the selected block. Tests check those properties and the
 eight-unit sample limit.
 
+The directional search and decoder share prediction and reconstruction.
+The `intra::edge` contract gives the exact sample at each available edge
+offset. For a side of 16 (Y) or 8 (chroma), [neighbors](../tests/encoder/specs/Lib.antt)
+proves the two buffers yield the same reads given equality above the
+block row and to the left within that row. Unvisited samples may differ.
+The companion `paint` proof shows how writing the same reconstruction
+establishes agreement at one index while preserving other agreements.
+Traversal and bitstream tests check the premises across whole pictures.
+
 Run the following from the repository root using the
 [toolchain prerequisites](toolchain.md). The second command adds comparisons
 with the local FFmpeg H.264 decoder.
@@ -77,9 +104,10 @@ python3 -B tests/encoder/check.py build/encoder --local
 ```
 
 The [test driver](../tests/encoder/main.rt) accepts
-`INPUT.yuv WIDTH HEIGHT pcm|adaptive REPETITIONS` and emits just the final
+`INPUT.yuv WIDTH HEIGHT pcm|adaptive|exact|directional REPETITIONS` and emits just the final
 access unit on stdout. `--decode INPUT.h264` invokes the RattleAV decoder.
-The tests compare all 54 outputs with the independent Python mode search
+Use `stats` or `exact-stats` for directional or exact output with costs on stderr.
+The tests compare all 116 outputs with the independent Python mode search
 and [syntax generator](../tests/intra/inputs.py). They compare every
 reconstructed byte with the reference picture and, when enabled, FFmpeg.
 Cases include both sides of each midpoint, saturation, fallback at error
@@ -145,15 +173,52 @@ picture and largest batch peak. Startup, input and output costs are
 amortized across 512 pictures. Decoder and scoring costs are excluded.
 The CSV includes elapsed wall time and each encoded output's SHA-256.
 
-## Decision and next steps
+## Directional measurements
 
-Keep this as a single-picture experiment. A predictor that often falls
-back to raw samples cannot target a bitrate. The next step is to count
-fallbacks and try horizontal and vertical prediction, both already
-supported by the decoder. Check the error limit for each candidate and
-compare encoded size and CPU at matched quality on the same pictures.
+At identical, byte-exact quality, directional prediction saved about 87%
+on the two stripe patterns and nothing on either photo. It also used
+substantially more CPU than writing literal samples. Each cell below
+reports **bytes / CPU µs per picture / peak KiB**. The last column counts
+literal blocks out of 64 in exact mode.
 
-Before adding motion prediction, test textured real-world inputs with
-redistribution rights, extend residual coding in both directions and
-prove that encoder and decoder reach the same reconstructed edges after
-each block. Continuous output also needs timing, buffer and level checks.
+| Input | PCM | Exact search | Fallbacks |
+| --- | ---: | ---: | ---: |
+| Neutral | 24733 / 99.1 / 388 | 93 / 6412.5 / 260 | 0 |
+| Ramp | 24733 / 87.5 / 388 | 24733 / 3767.0 / 388 | 64 |
+| Mixed | 24733 / 90.8 / 388 | 24733 / 3811.9 / 388 | 64 |
+| Noise | 24733 / 91.2 / 388 | 24733 / 3584.0 / 388 | 64 |
+| Horizontal | 24837 / 100.2 / 388 | 3186 / 3749.5 / 260 | 8 |
+| Vertical | 24733 / 89.5 / 388 | 3178 / 3673.0 / 260 | 8 |
+| China | 24733 / 86.5 / 388 | 24733 / 3585.2 / 388 | 64 |
+| Flower | 24733 / 84.8 / 388 | 24733 / 3498.3 / 388 | 64 |
+
+Allowing eight units of error reduced China to 20,501 bytes (53 fallbacks,
+48.173 dB luma PSNR). Flower still used 64 literal blocks. The
+[raw trials](../benchmarks/modes.csv) include all three modes, per-plane
+quality, mode costs, hashes and resource measurements. Compare these
+lossy results separately because the error cap allows different PSNRs.
+
+The [driver](../benchmarks/modes.py) uses the four synthetic inputs above,
+two stripe patterns and fixed 128 × 128 crops at (256, 148) converted by
+FFmpeg to YUV420. It checks the JPEG hashes locally. The images come from
+[scikit-learn 1.8.0](https://github.com/scikit-learn/scikit-learn/blob/1.8.0/sklearn/datasets/images/README.txt)
+under [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/).
+[China](https://www.flickr.com/photos/danielbuechele/6061409035/) is
+credited to danielbuechele. The package also names danielbuechele for
+[Flower](https://www.flickr.com/photos/vultilion/6056698931/) and links
+to Vultilion. Neither photo is included in this repository.
+
+After the build above, run the first command with scikit-learn 1.8.0
+installed to repeat the experiment. The second summarizes the published
+trials without the images.
+
+```sh
+python3 -B benchmarks/modes.py > build/modes.csv
+python3 -B benchmarks/modes.py benchmarks/modes.csv
+```
+
+This run used CPU 0 on an Intel Xeon Platinum 8573C Linux worker with
+GCC 14.2.0 and FFmpeg 7.1.6. Each case used five batches of 32 encodes
+with alternating order and the same median CPU and maximum RSS convention
+as above. The driver checks every output against both decoders and checks
+the search output and counters against an independent Python implementation.

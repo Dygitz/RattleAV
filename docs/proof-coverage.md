@@ -167,8 +167,11 @@ See the [measurements](filters.md#measurements) for numerical error.
 The [intra decoder](intra.md) checks cursor progress, dimensions, rounded
 means, clipping, individual plane writes and returned plane lengths.
 Tests compare Y, Cb and Cr separately with a pinned FFmpeg decode.
-Proving that traversal covers each pixel once and reads the correct
-neighboring samples remains open.
+The shared edge contract identifies the available top and left samples.
+The [neighbor proof](../tests/encoder/specs/Lib.antt) establishes equality
+of these reads given agreement on the completed raster prefix. Equal
+writes establish agreement at the updated index and preserve all other
+agreements. Full traversal coverage remains open.
 
 ## H.264 intra encoding
 
@@ -176,8 +179,9 @@ The [encoder](encoder.md) proves the two DC sum stages, integer quantizer
 thresholds, dimensions and buffer lengths on success. The
 [reference search](../tests/encoder/check.py) evaluates squared errors
 for all three candidate levels and compares the serialized output.
-Whole-picture reconstruction and the eight-unit error limit are tested
-against the reference and two decoders.
+The [directional search oracle](../tests/encoder/directional.py) also
+checks mode costs and fallback counts. Tests check reconstruction and
+the exact or eight-unit limit against the reference and two decoders.
 
 ## Contract map
 
