@@ -46,6 +46,15 @@ RATTLE_FIXTURES=fixtures/generated bash scripts/verify-smoke.sh
 The linked guides describe which parsing, validation and file operations
 remain outside each theorem. FFmpeg comparisons run when fixtures are enabled.
 
+## Fragmented MP4
+
+The [fragment reader](fragments.md) proves signed offset arithmetic, the
+composition timestamp and each packet's bounds within the supplied media
+range. A successful step advances the byte cursor by the sample size and
+the decode clock by its duration. Tests check the choice of track, defaults
+and associated media box against synthetic cases and ffprobe. The contracts
+do not establish that different runs have disjoint payloads.
+
 ## Contract map
 
 Read each `ensures` in the linked source with its function signature.
