@@ -1,0 +1,81 @@
+from RattleGenerated.Prelude use
+    List, [], ◌∷◌, drop, length, refl, take, ℕ, ◌++◌, ◌+◌, ◌*◌, ◌%◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from native.List use length-append, take-length
+from std.Path use ap, sym, ◌∙◌
+
+abbrev Bytes : Type 0
+Bytes = List ℕ
+
+-- Build the header in the writer’s append order. The prefix ends at the sample rate.
+abbrev prefix : ℕ → ℕ → ℕ → Bytes
+prefix channels rate n =
+    ((((((([] ++ [ 82, 73, 70, 70 ]) ++ little_endian 4 (36 + n))
+     ++ [ 87, 65, 86, 69, 102, 109, 116, 32 ]) ++ little_endian 4 16)
+     ++ little_endian 2 1) ++ little_endian 2 channels) ++ little_endian 4 rate)
+
+abbrev pub header : ℕ → ℕ → ℕ → ℕ → Bytes
+header channels rate byte_rate n =
+    ((((prefix channels rate n ++ little_endian 4 byte_rate) ++ little_endian 2 (2 * channels))
+     ++ little_endian 2 16) ++ [ 100, 97, 116, 97 ]) ++ little_endian 4 n
+
+abbrev pub encode : ℕ → ℕ → Bytes → Bytes
+encode channels rate samples =
+    header channels rate (rate * (2 * channels)) (length samples) ++ samples
+
+abbrev pub field : Bytes → ℕ → ℕ → ℕ
+field file at width = of_little_endian (take width (drop at file))
+
+abbrev pub chunk_size : Bytes → ℕ → ℕ
+chunk_size file at = field file (at + 4) 4
+
+abbrev pub body : Bytes → ℕ → Bytes
+body file at = drop (at + 8) (take (at + 8 + chunk_size file at) file)
+
+abbrev pub next : Bytes → ℕ → ℕ
+next file at = at + 8 + chunk_size file at + (chunk_size file at % 2)
+
+word : (n : ℕ) → n < 2 ^ 32 → of_little_endian (little_endian 4 n) ≡ n
+word n h = omega h
+
+short : (n : ℕ) → n < 2 ^ 16 → of_little_endian (little_endian 2 n) ≡ n
+short n h = omega h
+
+-- The reader follows the fmt chunk's length (including word padding), then
+-- reads the data chunk at that position and uses its declared byte count.
+abbrev decode : Bytes → ℕ × ℕ × Bytes
+decode file =
+    let fmt = body file 12 in
+    (field fmt 2 2, field fmt 4 4, body file (next file 12))
+
+pub roundtrip : (channels rate : ℕ) (samples : Bytes) →
+    channels ≤ 2 → rate < 2 ^ 32 → length samples + 36 < 2 ^ 32 →
+    decode (encode channels rate samples) ≡ (channels, rate, samples)
+roundtrip channels rate samples c r s =
+    let file = encode channels rate samples in
+    let len : length file ≡ 44 + length samples =
+          length-append (header channels rate (rate * (2 * channels)) (length samples)) samples in
+    let count : chunk_size file 36 ≡ length samples = word (length samples) (omega s) in
+    let all : take (44 + length samples) file ≡ file = rw (sym len) (take-length file) in
+    let audio : body file 36 ≡ samples =
+          ap (drop 44) (ap (λ n. take (44 + n) file) count ∙ all) in
+    let ch : field (body file 12) 2 2 ≡ channels = short channels (omega c) in
+    let hz : field (body file 12) 4 4 ≡ rate = word rate r in
+    rw (ch, hz, audio) refl
+
+-- The writer also sets every format validator field and the RIFF length.
+-- A 16-byte fmt body ends on a word boundary, immediately before data.
+pub metadata : (channels rate : ℕ) (samples : Bytes) →
+    channels ≤ 2 → rate * (2 * channels) < 2 ^ 32 → length samples + 36 < 2 ^ 32 →
+    let file = encode channels rate samples in
+    let fmt = body file 12 in
+    (field file 4 4 ≡ 36 + length samples) × (length file ≡ 44 + length samples) ×
+    (field file 12 4 ≡ 544501094) × (chunk_size file 12 ≡ 16) × (next file 12 ≡ 36) ×
+    (field file 36 4 ≡ 1635017060) × (chunk_size file 36 ≡ length samples) ×
+    (field fmt 0 2 ≡ 1) × (field fmt 14 2 ≡ 16) ×
+    (field fmt 8 4 ≡ rate * (2 * channels)) × (field fmt 12 2 ≡ 2 * channels)
+metadata channels rate samples c r s =
+    (word (36 + length samples) (omega s),
+     length-append (header channels rate (rate * (2 * channels)) (length samples)) samples,
+     refl, refl, refl, refl, word (length samples) (omega s),
+     refl, refl, word (rate * (2 * channels)) r, short (2 * channels) (omega c))

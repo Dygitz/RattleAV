@@ -1,0 +1,32 @@
+//! Test driver. Decode FILE RAW or encode RAW FILE RATE CHANNELS.
+mod layout;
+mod reader;
+mod wav;
+
+use std::fs;
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = std::env::args();
+    let _ = args.next();
+    let Some(src) = args.next() else { return 2; };
+    let Some(dst) = args.next() else { return 2; };
+    let Ok(bytes) = fs::read(src) else { return 3; };
+    if let Some(rate) = args.next() {
+        let Some(channels) = args.next() else { return 2; };
+        let Ok(hz) = rate.parse::<u32>() else { return 2; };
+        let Ok(count) = channels.parse::<u16>() else { return 2; };
+        match wav::write(hz, count, &bytes) {
+            Ok(file) => if fs::write(dst, &file).is_ok() { 0 } else { 3 },
+            Err(e) => { eprintln!("{:?}", e); 1 }
+        }
+    } else {
+        match wav::read(&bytes) {
+            Ok(wave) => {
+                println!("{} {} {}", wave.rate, wave.pcm.channels, wave.pcm.frames);
+                if fs::write(dst, wave.samples).is_ok() { 0 } else { 3 }
+            }
+            Err(e) => { eprintln!("{:?}", e); 1 }
+        }
+    }
+}
