@@ -216,6 +216,8 @@ The [crop API](docs/crop.md) selects a zero-copy 4:2:0 view with an even
 origin, including odd-sized rectangles on padded source planes.
 The [bilinear resizer](docs/resize.md) scales all three planes of a full
 frame or crop into tightly packed YUV420 using fixed-point weights.
+The [color converter](docs/color.md) maps between YUV420 and RGB24.
+Callers supply the matrix (BT.601 or BT.709), range and chroma siting.
 
 The [2× downscaler](docs/scale.md) halves a Gray8 plane with a 2 × 2 box
 filter. Its scalar and SIMD paths use the same rounding rule, including
@@ -229,7 +231,7 @@ The [PNG decoder](docs/png.md) returns packed RGB or RGBA pixels from
 non-interlaced 8-bit truecolor images. It supports all five scanline
 filters and includes a [bounded zlib decoder](docs/inflate.md).
 
-The PNG decoder and scaler are library APIs. The FLAC and AAC commands share the WAV header writer.
+The PNG decoder, crop, resize and color operations are library APIs. The FLAC and AAC commands share the WAV header writer.
 
 ## Proofs, tests and performance
 

@@ -1,0 +1,103 @@
+//! Feed either conversion one padded frame. Include output padding in the result.
+mod layout;
+mod color;
+mod crop;
+mod resize;
+
+use color::{Frame, Matrix, Range, Siting, Error, from_rgb, to_rgb};
+use std::io::{self, Write};
+
+fn invalid() {
+    let m = Some(Matrix::Bt709);
+    let r = Some(Range::Limited);
+    let s = Some(Siting::Center);
+    assert!(matches!(Frame::new(3, 3, None, r, s), Err(Error::Unspecified)));
+    assert!(matches!(Frame::new(3, 3, m, None, s), Err(Error::Unspecified)));
+    assert!(matches!(Frame::new(3, 3, m, r, None), Err(Error::Unspecified)));
+    assert!(Frame::new(0, 3, m, r, s).is_err());
+    let f = Frame::new(3, 3, m, r, s).unwrap();
+    assert!(f.with_size(4, 0).is_err());
+    let strides = [3, 2, 2];
+    let mut rgb = [77u8; 27];
+    assert!(to_rgb(f, &[0; 8], &[0; 4], &[0; 4], strides, &mut rgb, 9).is_err());
+    assert!(to_rgb(f, &[0; 9], &[0; 4], &[0; 3], strides, &mut rgb, 9).is_err());
+    assert!(to_rgb(f, &[0; 9], &[0; 4], &[0; 4], strides, &mut rgb, 8).is_err());
+    assert!(to_rgb(f, &[0; 9], &[0; 4], &[0; 4], strides, &mut rgb, usize::MAX).is_err());
+    assert!(rgb == [77u8; 27]);
+    let mut y = [77u8; 9];
+    assert!(from_rgb(f, &rgb[..26], 9, &mut y, &mut [0; 4], &mut [0; 4], strides).is_err());
+    assert!(from_rgb(f, &rgb, 9, &mut y, &mut [0; 3], &mut [0; 4], strides).is_err());
+    assert!(from_rgb(f, &rgb, 9, &mut y, &mut [0; 4], &mut [0; 4], [3, 2, 1]).is_err());
+    assert!(y == [77u8; 9]);
+}
+
+// A padded limited-range BT.709 picture, cropped and reduced by two.
+// The four 2x2 luma cells have means 63, 80, 100 and 120. The selected
+// chroma is constant. Changing the range or matrix changes the RGB bytes.
+fn geometry() {
+    let frame = Frame::new(6, 4, Some(Matrix::Bt709), Some(Range::Limited),
+                           Some(Siting::Center)).unwrap();
+    let y = [
+        0, 0, 62, 64, 79, 81, 255, 255,
+        0, 0, 62, 64, 79, 81, 255, 255,
+        0, 0, 99, 101, 119, 121, 255, 255,
+        0, 0, 99, 101, 119, 121, 255, 255,
+    ];
+    let cb = [0, 102, 102, 255, 0, 102, 102, 255];
+    let cr = [0, 240, 240, 255, 0, 240, 240, 255];
+    let rect = crop::Rect { x: 2, y: 0, width: 4, height: 4 };
+    let view = crop::view(frame.width, frame.height, [8, 4, 4],
+                          [y.len(), cb.len(), cr.len()], rect).unwrap();
+    let cropped = frame.with_size(view.y.width, view.y.height).unwrap();
+    let output = cropped.with_size(2, 2).unwrap();
+    let mut scaled = [0u8; 6];
+    resize::scale(view, &y, &cb, &cr, output.width, output.height, &mut scaled).unwrap();
+    let mut rgb = [0u8; 12];
+    let tag = to_rgb(output, &scaled[..4], &scaled[4..5], &scaled[5..],
+                     [2, 1, 1], &mut rgb, 6).unwrap();
+    assert!(matches!(tag.color.matrix, Matrix::Bt709));
+    assert!(matches!(tag.color.range, Range::Limited));
+    assert!(matches!(tag.color.siting, Siting::Center));
+    assert!(rgb == [255, 1, 0, 255, 20, 20, 255, 44, 43, 255, 67, 66]);
+}
+
+#[unconfined]
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let Some(path) = args.next() else { invalid(); geometry(); return };
+    let data = std::fs::read(path).unwrap();
+    let w = args.next().unwrap().parse::<usize>().unwrap();
+    let h = args.next().unwrap().parse::<usize>().unwrap();
+    let pad = args.next().unwrap().parse::<usize>().unwrap();
+    let mode = args.next().unwrap().parse::<usize>().unwrap();
+    assert!(w <= 4096 && h <= 4096 && pad <= 32 && mode < 16);
+    let matrix = if mode & 1 == 0 { Matrix::Bt601 } else { Matrix::Bt709 };
+    let range = if mode & 2 == 0 { Range::Limited } else { Range::Full };
+    let siting = if mode & 4 == 0 { Siting::Center } else { Siting::Left };
+    let tag = Frame::new(1, 1, Some(matrix), Some(range), Some(siting)).unwrap();
+    let frame = tag.with_size(w, h).unwrap();
+    let cw = (w+1)/2;
+    let ch = (h+1)/2;
+    let stride = 3*w + pad;
+    let strides = [w+pad, cw+2*pad, cw+3*pad];
+    let a = strides[0]*h;
+    let b = a + strides[1]*ch;
+    let end = b + strides[2]*ch;
+    if mode & 8 == 0 {
+        assert!(data.len() == end);
+        let mut rgb = vec![205u8; stride*h];
+        let f = to_rgb(frame, &data[..a], &data[a..b], &data[b..], strides, &mut rgb, stride).unwrap();
+        assert!(f.width == w && f.height == h);
+        io::stdout().write_all(&rgb).unwrap();
+    } else {
+        assert!(data.len() == stride*h);
+        let mut y = vec![205u8; a];
+        let mut cb = vec![205u8; b-a];
+        let mut cr = vec![205u8; end-b];
+        let f = from_rgb(frame, &data, stride, &mut y, &mut cb, &mut cr, strides).unwrap();
+        assert!(f.width == w && f.height == h);
+        io::stdout().write_all(&y).unwrap();
+        io::stdout().write_all(&cb).unwrap();
+        io::stdout().write_all(&cr).unwrap();
+    }
+}

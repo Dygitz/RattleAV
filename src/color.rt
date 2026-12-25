@@ -1,0 +1,280 @@
+//! Nonlinear RGB24 ↔ planar 8-bit Y′CbCr 4:2:0. All strides are bytes.
+use crate::layout;
+
+#[derive(Clone, Copy)]
+pub enum Matrix { Bt601, Bt709 }
+
+#[derive(Clone, Copy)]
+pub enum Range { Limited, Full }
+
+#[derive(Clone, Copy)]
+pub enum Siting { Center, Left }
+
+#[derive(Clone, Copy)]
+pub struct Color {
+    pub matrix: Matrix,
+    pub range: Range,
+    pub siting: Siting,
+}
+
+/// The color tag always describes the YUV side, including on an RGB round trip.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub color: Color,
+}
+
+#[derive(Debug, Drop)]
+pub enum Error { Unspecified, Layout }
+
+impl Frame {
+    #[total]
+    pub fn new(width: usize, height: usize, matrix: Option<Matrix>,
+               range: Option<Range>, siting: Option<Siting>) -> Result<Frame, Error>
+        ensures {
+            (f : _) → result ≡ Ok f →
+            (f.width ≡ width) × (f.height ≡ height) × (0 < width) × (0 < height)
+            × (matrix ≡ Some f.color.matrix) × (range ≡ Some f.color.range)
+            × (siting ≡ Some f.color.siting)
+        }
+    {
+        if width == 0 || height == 0 { return Err(Error::Layout); }
+        let Some(matrix) = matrix else { return Err(Error::Unspecified) };
+        let Some(range) = range else { return Err(Error::Unspecified) };
+        let Some(siting) = siting else { return Err(Error::Unspecified) };
+        Ok(Frame { width, height, color: Color { matrix, range, siting } })
+    }
+
+    /// Carry the color description through a geometry-only operation.
+    #[total]
+    pub fn with_size(&self, width: usize, height: usize) -> Result<Frame, Error>
+        ensures {
+            (f : _) → result ≡ Ok f →
+            (f.width ≡ width) × (f.height ≡ height) × (0 < width) × (0 < height)
+            × (f.color ≡ self.now.color)
+        }
+    {
+        if width == 0 || height == 0 { return Err(Error::Layout); }
+        Ok(Frame { width, height, color: self.color })
+    }
+}
+
+#[total]
+fn clip(x: i128) -> u8
+    ensures { x <ℤ pos 0 → result ≡ 0 }
+    ensures { pos 255 <ℤ x → result ≡ 255 }
+    ensures { pos 0 ≤ℤ x → x ≤ℤ pos 255 → pos result ≡ x }
+{
+    if x < 0 { 0 } else if x > 255 { 255 } else { x as u8 }
+}
+
+/// Nearest with ties upward. Negative quotients always clip to zero.
+#[total]
+fn code(n: i64, d: i64) -> u8
+    requires { pos 0 <ℤ d }
+{
+    clip((n as i128 + (d / 2) as i128) / d as i128)
+}
+
+// Kr, Kg and Kb in units of 1/10000. Scale legal code spans independently.
+#[derive(Clone, Copy)]
+struct Coeff {
+    kr: i64, kg: i64, kb: i64,
+    black: i64, luma: i64, chroma: i64,
+}
+
+#[total]
+fn coefficients(color: Color) -> Coeff
+    ensures {
+        (pos 0 <ℤ result.kr) × (result.kr <ℤ pos 3000)
+        × (pos 0 <ℤ result.kg) × (result.kg <ℤ pos 8000)
+        × (pos 0 <ℤ result.kb) × (result.kb <ℤ pos 1200)
+        × (pos 0 ≤ℤ result.black) × (result.black ≤ℤ pos 16)
+        × (pos 0 <ℤ result.luma) × (result.luma ≤ℤ pos 255)
+        × (pos 0 <ℤ result.chroma) × (result.chroma ≤ℤ pos 255)
+    }
+{
+    let (kr, kg, kb) = match color.matrix {
+        Matrix::Bt601 => (2990, 5870, 1140),
+        Matrix::Bt709 => (2126, 7152, 722),
+    };
+    let (black, luma, chroma) = match color.range {
+        Range::Limited => (16, 219, 224),
+        Range::Full => (0, 255, 255),
+    };
+    Coeff { kr, kg, kb, black, luma, chroma }
+}
+
+#[total]
+fn deviation(k: i64, code: u8, span: i64) -> i64
+    requires { (pos 0 <ℤ k) × (k <ℤ pos 3000) × (pos 0 <ℤ span) × (span ≤ℤ pos 255) }
+    ensures { (pos 0 -ℤ pos 700000000 ≤ℤ result) × (result ≤ℤ pos 700000000) }
+{
+    2 * (10000 - k) * (code as i64 - 128) * span
+}
+
+#[total]
+fn level(code: u8, black: i64, span: i64) -> i64
+    requires { (pos 0 ≤ℤ black) × (black ≤ℤ pos 16) × (pos 0 <ℤ span) × (span ≤ℤ pos 255) }
+    ensures { (pos 0 -ℤ pos 700000000 ≤ℤ result) × (result ≤ℤ pos 700000000) }
+{
+    (code as i64 - black) * span * 10000
+}
+
+#[total]
+fn weighted_code(value: i64, weight: i64) -> i64
+    requires { (pos 0 -ℤ pos 700000000 ≤ℤ value) × (value ≤ℤ pos 700000000) }
+    requires { (pos 0 <ℤ weight) × (weight <ℤ pos 8000) }
+    ensures { (pos 0 -ℤ pos 5600000000000 ≤ℤ result) × (result ≤ℤ pos 5600000000000) }
+{
+    value * weight
+}
+
+#[total]
+fn denominator(luma: i64, chroma: i64) -> i64
+    requires { (pos 0 <ℤ luma) × (luma ≤ℤ pos 255) }
+    requires { (pos 0 <ℤ chroma) × (chroma ≤ℤ pos 255) }
+    ensures { (pos 0 <ℤ result) × (result ≤ℤ pos 700000000) }
+{
+    luma * chroma * 10000
+}
+
+#[total]
+fn decode(color: Color, y: u8, cb: u8, cr: u8) -> [u8; 3] {
+    let c = coefficients(color);
+    // Keep the red and blue deviations unrounded when recovering green.
+    let d = denominator(c.luma, c.chroma);
+    let level = level(y, c.black, c.chroma);
+    let red = deviation(c.kr, cr, c.luma);
+    let blue = deviation(c.kb, cb, c.luma);
+    let green = weighted_code(level, c.kg) - weighted_code(red, c.kr)
+                - weighted_code(blue, c.kb);
+    [code(255 * (level + red), d), code(255 * green, d * c.kg),
+     code(255 * (level + blue), d)]
+}
+
+#[total]
+fn luma(color: Color, rgb: [u8; 3]) -> u8 {
+    let c = coefficients(color);
+    let sum = c.kr * rgb[0] as i64 + c.kg * rgb[1] as i64 + c.kb * rgb[2] as i64;
+    let d = 255 * 10000;
+    code(c.black * d + c.luma * sum, d)
+}
+
+#[total]
+fn weighted(color: Color, sum: [u16; 3]) -> i64
+    ensures { (pos 0 ≤ℤ result) × (result ≤ℤ pos 800000000) }
+{
+    let c = coefficients(color);
+    c.kr * sum[0] as i64 + c.kg * sum[1] as i64 + c.kb * sum[2] as i64
+}
+
+#[total]
+fn chroma(color: Color, sum: [u16; 3]) -> [u8; 2] {
+    let c = coefficients(color);
+    let r = sum[0] as i64;
+    let b = sum[2] as i64;
+    let y = weighted(color, sum);
+    // Divide by four only here, along with the matrix and range factors.
+    let db = 4 * 255 * 2 * (10000 - c.kb);
+    let dr = 4 * 255 * 2 * (10000 - c.kr);
+    [code(128 * db + c.chroma * (10000 * b - y), db),
+     code(128 * dr + c.chroma * (10000 * r - y), dr)]
+}
+
+#[never_panics]
+fn layouts(frame: Frame, strides: [usize; 3], lengths: [usize; 3],
+           stride: usize, bytes: usize) -> Result<(layout::Yuv420, layout::Plane), Error> {
+    let planes = layout::yuv420(frame.width, frame.height, strides, lengths)
+        .map_err(|_| Error::Layout)?;
+    let rgb = layout::packed(frame.width, frame.height, stride, layout::Pixel::Rgb8, bytes)
+        .map_err(|_| Error::Layout)?;
+    Ok((planes, rgb))
+}
+
+#[total]
+fn at(plane: layout::Plane, x: usize, y: usize, len: usize) -> Result<usize, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (n ≡ y * plane.stride + x * plane.pixel_bytes)
+        × (n + plane.pixel_bytes ≤ len) × (0 < plane.pixel_bytes)
+    }
+{
+    let n = plane.pixel_offset(x, y).map_err(|_| Error::Layout)?;
+    if plane.extent > len || plane.pixel_bytes == 0 { return Err(Error::Layout); }
+    Ok(n)
+}
+
+#[total]
+fn triplet(plane: layout::Plane, x: usize, y: usize, len: usize) -> Result<usize, Error>
+    ensures { (n : _) → result ≡ Ok n → n + 3 ≤ len }
+{
+    if plane.pixel_bytes != 3 { return Err(Error::Layout); }
+    at(plane, x, y, len)
+}
+
+/// Expand each chroma sample onto its 2×2 tile. Left-sited ties go left.
+#[never_panics]
+pub fn to_rgb(frame: Frame, y: &[u8], cb: &[u8], cr: &[u8], strides: [usize; 3],
+              rgb: &mut [u8], rgb_stride: usize) -> Result<Frame, Error>
+    ensures { (f : _) → result ≡ Ok f → f ≡ frame }
+{
+    let (planes, packed) = layouts(frame, strides, [y.len(), cb.len(), cr.len()],
+                                   rgb_stride, rgb.len())?;
+    for j in 0..frame.height {
+        for i in 0..frame.width {
+            let yy = y[at(planes.y, i, j, y.len())?];
+            let u = cb[at(planes.cb, i/2, j/2, cb.len())?];
+            let v = cr[at(planes.cr, i/2, j/2, cr.len())?];
+            let p = triplet(packed, i, j, rgb.len())?;
+            rgb[p..p+3].copy_from_slice(&decode(frame.color, yy, u, v));
+        }
+    }
+    Ok(frame)
+}
+
+/// Left-sited chroma uses the vertical pair twice. Replicate the last
+/// active column or row in an incomplete tile. Never read padding.
+#[never_panics]
+pub fn from_rgb(frame: Frame, rgb: &[u8], rgb_stride: usize,
+                y: &mut [u8], cb: &mut [u8], cr: &mut [u8],
+                strides: [usize; 3]) -> Result<Frame, Error>
+    ensures { (f : _) → result ≡ Ok f → f ≡ frame }
+{
+    let (planes, packed) = layouts(frame, strides, [y.len(), cb.len(), cr.len()],
+                                   rgb_stride, rgb.len())?;
+    if frame.width == 0 || frame.height == 0 { return Err(Error::Layout); }
+    for j in 0..planes.cb.height {
+        for i in 0..planes.cb.width {
+            if i > usize::MAX / 2 || j > usize::MAX / 2 { return Err(Error::Layout); }
+            let mut tile = [[0u8; 3]; 4];
+            for k in 0..4 {
+                let col = i*2 + k%2;
+                let row = j*2 + k/2;
+                let p = triplet(packed, col.min(frame.width-1), row.min(frame.height-1), rgb.len())?;
+                let pixel = [rgb[p], rgb[p+1], rgb[p+2]];
+                if col < frame.width && row < frame.height {
+                    let n = at(planes.y, col, row, y.len())?;
+                    y[n] = luma(frame.color, pixel);
+                }
+                tile[k] = pixel;
+            }
+            let mut sum = [0u16; 3];
+            for k in 0..3 {
+                let left = tile[0][k] as u16 + tile[2][k] as u16;
+                let right = tile[1][k] as u16 + tile[3][k] as u16;
+                sum[k] = match frame.color.siting {
+                    Siting::Center => left + right,
+                    Siting::Left => left + left,
+                };
+            }
+            let pair = chroma(frame.color, sum);
+            let u = at(planes.cb, i, j, cb.len())?;
+            let v = at(planes.cr, i, j, cr.len())?;
+            cb[u] = pair[0];
+            cr[v] = pair[1];
+        }
+    }
+    Ok(frame)
+}

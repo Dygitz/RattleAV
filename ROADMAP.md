@@ -17,7 +17,11 @@ or [WebM](docs/webm.md) metadata, [select and copy MP4 tracks](docs/copy.md),
 [extract both tracks on a shared timeline](docs/sync.md) or
 [convert supported FLAC](docs/flac.md).
 The [intra decoder](docs/intra.md) and [encoder](docs/encoder.md) handle
-individual pictures. See the [proof map](docs/proof-coverage.md) for the
+individual pictures. Library callers can [crop](docs/crop.md) and
+[resize](docs/resize.md) planar YUV420 and [convert between YUV420 and
+RGB24](docs/color.md) with explicit color metadata. CLI integration is
+tracked in [#79](https://github.com/Dygitz/RattleAV/issues/79).
+See the [proof map](docs/proof-coverage.md) for the
 boundary between verified properties and reference tests.
 
 ## Release plan
