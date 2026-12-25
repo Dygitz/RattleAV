@@ -26,6 +26,8 @@ pub struct Channel {
     pub shape: u8,
     pub bands: Vec<Band>,
     pub coeffs: Vec<i32>,
+    // Noise consumes random values in transmitted order, unlike the IMDCT.
+    pub noise: Vec<Band>,
 }
 
 #[derive(Drop)]
@@ -153,7 +155,6 @@ fn sections(b: &mut Bits, w: Windows, gain: i32, right: bool) -> Result<Vec<Sect
         while left > 0 {
             let book = b.take(4)? as u8;
             if book == 12 || (book >= 14 && !right) { return Err(Error::Malformed); }
-            if book == 13 { return Err(Error::Unsupported); }
             let mut count = 0usize;
             loop {
                 let n = b.take(width)? as usize;
@@ -169,8 +170,24 @@ fn sections(b: &mut Bits, w: Windows, gain: i32, right: bool) -> Result<Vec<Sect
     // Intensity positions and regular spectral scalefactors accumulate separately.
     let mut amplitude = gain;
     let mut intensity = 0i32;
+    let mut noise = gain.checked_sub(90).ok_or(Error::Malformed)?;
+    let mut first_noise = true;
     for slot in &mut slots {
         if slot.book == 0 { continue; }
+        if slot.book == 13 {
+            let diff = if first_noise {
+                first_noise = false;
+                let raw = b.take(9)?;
+                if raw > 511 { return Err(Error::Malformed); }
+                raw as i32 - 256
+            } else {
+                books::scale(b)?
+            };
+            noise = noise.checked_add(diff).ok_or(Error::Malformed)?;
+            if noise < -100 || noise > 155 { return Err(Error::Unsupported); }
+            slot.scale = noise;
+            continue;
+        }
         let delta = books::scale(b)?;
         if slot.book >= 14 {
             intensity = intensity.checked_add(delta).ok_or(Error::Malformed)?;
@@ -226,6 +243,7 @@ fn channel(b: &mut Bits, rate: u32, common: Option<Windows>, right: bool,
     }
     let mut coeffs = vec![0i32; 1024];
     let mut bands = Vec::new();
+    let mut noise = Vec::new();
     let mut window = 0usize;
     let short = w.sequence == 2;
     if w.groups > 8 || w.max > 51 { return Err(Error::Malformed); }
@@ -257,13 +275,15 @@ fn channel(b: &mut Bits, rate: u32, common: Option<Windows>, right: bool,
         for s in 0..w.max {
             for j in 0..count {
                 let i = (window+j)*w.max+s;
-                unpack(b, *bands.get(i).ok_or(Error::Malformed)?, &mut coeffs)?;
+                let band = *bands.get(i).ok_or(Error::Malformed)?;
+                if band.book == 13 { noise.push(band); }
+                else { unpack(b, band, &mut coeffs)?; }
             }
         }
         window += count;
     }
     if window != (if short { 8 } else { 1 }) { return Err(Error::Malformed); }
-    Ok(Channel { sequence: w.sequence, shape: w.shape, bands, coeffs })
+    Ok(Channel { sequence: w.sequence, shape: w.shape, bands, coeffs, noise })
 }
 
 #[never_panics]

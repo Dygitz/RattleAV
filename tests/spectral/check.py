@@ -114,9 +114,10 @@ def synthetic(exe, path):
                 pack(lead + short + "1111010"), pack(lead + long + "000" + lead),
                 pack(sce + "11111111" + "00000000010" + "00010000110100000111")]:
         reject(bad)
+    reject(pack(lead + short + "1101010"))
     for flags in ("100", "010", "001"):
         reject(pack(lead + long + flags + "111"), "Unsupported")
-    for bits in [lead + short + "1101010", lead + long[:-1] + "1",
+    for bits in [lead + long[:-1] + "1",
                  "110000111010000111", "010", "011", "100", "101"]:
         reject(pack(bits), "Unsupported")
     for cfg in (asc(6), asc(4, flags=4), asc(4, 3)):
