@@ -80,6 +80,15 @@ Tests compare Y, Cb and Cr separately with a pinned FFmpeg decode.
 Proving that traversal covers each pixel once and reads the correct
 neighboring samples remains open.
 
+## H.264 intra encoding
+
+The [encoder](encoder.md) proves the two DC sum stages, integer quantizer
+thresholds, dimensions and buffer lengths on success. The
+[reference search](../tests/encoder/check.py) evaluates squared errors
+for all three candidate levels and compares the serialized output.
+Whole-picture reconstruction and the eight-unit error limit are tested
+against the reference and two decoders.
+
 ## Contract map
 
 Read each `ensures` in the linked source with its function signature.

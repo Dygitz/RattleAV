@@ -203,7 +203,7 @@ fn rounded(sum: u16, n: u16) -> Result<u8, Error>
 // Luma uses one mean per macroblock. Chroma chooses top/left samples
 // separately for each of its four 4x4 quadrants.
 #[never_panics]
-fn dc(data: &[u8], stride: usize, x: usize, y: usize, dx: usize, dy: usize, luma: bool)
+pub(crate) fn dc(data: &[u8], stride: usize, x: usize, y: usize, dx: usize, dy: usize, luma: bool)
     -> Result<u8, Error>
 {
     if x >= 128 || y >= 128 || dx >= 16 || dy >= 16 { return Err(Error::Malformed); }

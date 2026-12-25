@@ -11,8 +11,8 @@ The [shared layouts](docs/layout.md) support [PCM WAV](docs/wav.md),
 Use the [fragmented MP4 reader](docs/fragments.md) to inspect packet ranges
 or [rattleprobe](docs/webm.md) to inspect WebM tracks. The
 [H.264 experiment](docs/intra.md) decodes one intra picture.
-The next experiments are [local HLS packaging](https://github.com/Dygitz/RattleAV/issues/30)
-and [encoder evaluation](https://github.com/Dygitz/RattleAV/issues/31).
+Try [local HLS packaging](docs/hls.md) on fragmented H.264 or compare the
+[two intra encoding modes](docs/encoder.md#measurements).
 
 ## [v0.1 · Inspect MP4 files](https://github.com/Dygitz/RattleAV/milestone/1)
 
@@ -79,7 +79,18 @@ Explore H.264 decoding, fragmented MP4, WebM, streaming and encoding. Each exper
 | [#30](https://github.com/Dygitz/RattleAV/issues/30) | Package fragmented MP4 as a local HLS presentation | [#27](https://github.com/Dygitz/RattleAV/issues/27) |
 | [#31](https://github.com/Dygitz/RattleAV/issues/31) | Evaluate a first encoder and measure rate, quality and speed | [#25](https://github.com/Dygitz/RattleAV/issues/25), [#29](https://github.com/Dygitz/RattleAV/issues/29) |
 
-These are independent experiments. Promote a feature to a release only after defining its supported inputs, evidence of correctness and remaining limitations.
+## Next steps
+
+Prioritize synchronized audio and video for local HLS. Choose boundaries
+on video IDRs and check AAC priming, the final short packet and clock
+drift against the original packet timeline. Keep the current video-only
+path as a regression case.
+
+For encoding, [measure directional prediction](docs/encoder.md#decision-and-next-steps)
+before extending residual coding. Prove that both sides use the same
+reconstructed edges. Keep motion prediction and continuous streams outside
+the experiment until the intra path has a measured rate and quality tradeoff
+on textured inputs.
 
 ## Reporting results
 

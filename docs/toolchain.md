@@ -12,9 +12,12 @@ bash scripts/verify-smoke.sh
 Use Bash, GNU coreutils, grep, sed, curl with CA certificates, GNU tar, zstd and Python 3.
 On Ubuntu 24.04, install any missing tools with
 `sudo apt-get install bash coreutils grep sed curl ca-certificates tar zstd python3`.
-Allow at least 4 GiB of temporary disk space on a filesystem that permits execution
-and supports sparse files larger than 5 GiB. The copy tests need a filesystem
-that allows linking anonymous Linux `O_TMPFILE` files into a directory.
+Allow 4 GiB of temporary disk space for the CLI build or 7 GiB for the
+full suite, which keeps per-target proof caches until it exits. Use a
+filesystem that permits execution and supports sparse files larger than
+5 GiB. The copy tests need a filesystem that allows linking anonymous
+Linux `O_TMPFILE` files into a directory. The HLS tests use
+`renameat2` with `RENAME_NOREPLACE`.
 Set `TMPDIR` to a larger directory if needed. The script uses two compiler threads.
 CI uses the standard Ubuntu 24.04 runner.
 
@@ -100,6 +103,10 @@ operations and their limits. The [FLAC tests](../tests/test_flac.py)
 use the same executable to write WAV files and check rejection of unsupported
 or incomplete input. With fixtures enabled, FFmpeg supplies an independent
 decoder and additional encoded cases.
+
+The [intra encoder](encoder.md) runs its reference checks in the suite.
+The optional [performance measurements](encoder.md#measurements) also
+need a C compiler for the small process launcher.
 
 ## Using the box walker
 

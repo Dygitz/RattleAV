@@ -1,0 +1,43 @@
+mod reader;
+mod boxes;
+mod avc;
+mod layout;
+mod intra;
+mod encoder;
+
+use std::io::{self, Write};
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = std::env::args();
+    let _ = args.next();
+    let Some(path) = args.next() else { return 2 };
+    if path == "--decode" {
+        let Some(file) = args.next() else { return 2 };
+        let Ok(data) = std::fs::read(file) else { return 3 };
+        let Ok(image) = intra::decode(&data) else { return 4 };
+        let mut out = io::stdout();
+        if out.write_all(&image.y).is_err() || out.write_all(&image.cb).is_err()
+            || out.write_all(&image.cr).is_err() { return 3; }
+        return 0;
+    }
+    let Some(w) = args.next() else { return 2 };
+    let Some(h) = args.next() else { return 2 };
+    let Some(m) = args.next() else { return 2 };
+    let Some(n) = args.next() else { return 2 };
+    let Ok(width) = w.parse::<usize>() else { return 2 };
+    let Ok(height) = h.parse::<usize>() else { return 2 };
+    let Ok(count) = n.parse::<usize>() else { return 2 };
+    if count == 0 || count > 100000 || args.next().is_some() { return 2; }
+    let mode = match m.as_str() {
+        "pcm" => encoder::Mode::Pcm,
+        "adaptive" => encoder::Mode::Adaptive,
+        _ => return 2,
+    };
+    let Ok(data) = std::fs::read(path) else { return 3 };
+    for i in 0..count {
+        let Ok(encoded) = encoder::encode(&data, width, height, mode) else { return 4 };
+        if i + 1 == count && io::stdout().write_all(&encoded).is_err() { return 3; }
+    }
+    0
+}
