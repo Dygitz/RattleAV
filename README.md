@@ -144,9 +144,9 @@ timestamps and sync flags by track. Call `fragments::read` for a joined file or
 The probe and MP4-to-MP4 copy commands still require unfragmented MP4.
 
 The [Baseline H.264 access reader](docs/access.md) streams compressed
-pictures from MP4. The [intra picture decoder](docs/picture.md) uses
+pictures from MP4. The [picture decoder](docs/picture.md) uses
 [CAVLC](docs/cavlc.md), [inverse transforms](docs/transform.md), prediction
-and deblocking to reconstruct complete IDR pictures. It supports multiple
+and deblocking to reconstruct IDR and single-reference P pictures. It supports multiple
 slices, crop offsets and coded sizes through 1920 × 1088.
 
 The earlier [Annex B experiment](docs/intra.md) accepts a single Annex B IDR picture

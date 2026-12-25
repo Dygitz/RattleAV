@@ -1,10 +1,16 @@
-# Reconstruct progressive AVC intra pictures
+# Reconstruct progressive AVC pictures
 
-Pass one validated IDR unit from the [MP4 access reader](access.md) to
-[`picture::decode`](../src/picture.rt). The result owns three packed,
-filtered planes at coded size. Call `picture::visible(&frame, unit.config)`
-to obtain a contiguous 8-bit planar Y, Cb, Cr buffer at display size. An
-invalid picture returns an error before exposing any part of that picture.
+Create one [`picture::Decoder`](../src/picture.rt) per [access stream](access.md).
+Call `decoder.next(&unit)` once for each unit in decode order. The first
+unit must be an IDR. The result is a contiguous buffer at display size,
+in Y, Cb, Cr order with tightly packed 8-bit samples. An invalid picture
+returns an error before exposing any part of that picture.
+
+The decoder retains one filtered picture at coded size. An IDR drops that
+reference and restarts the frame number. A P picture requires a reference
+on the same track, matching dimensions and the next frame number, including
+wraparound. Failure clears the reference. Never mix units from different
+streams. After seeking, initialize a new decoder at a sync IDR.
 
 ## Decoding order
 
@@ -32,10 +38,34 @@ an all-IDR stream and at most one otherwise.
   1 disables filtering. Mode 2 excludes edges shared with another slice.
   The decoder crops only after filtering.
 
+## Predictive pictures
+
+P slices can contain intra blocks, P_Skip and every single-reference L0
+partition shape from 16×16 down to 4×4. The skip count must fit the rest
+of the slice. A skipped block has no residual. Coded blocks accept luma
+and chroma residuals with the inter coded-block-pattern mapping.
+
+The [motion predictor](../src/motion.rt) derives neighboring candidates
+from earlier partitions in the same slice. It selects directional or
+median prediction, handles the zero-vector skip rule and adds signed motion
+differences. Vectors use quarter-luma-pixel units, limited to −8192 through
+8191 horizontally and −2048 through 2047 vertically.
+
+Motion compensation uses the uncropped reference. Each tap extends the
+nearest coded edge. Luma half-pixel values use six taps, retaining full
+intermediate precision on diagonals. Quarter positions average adjacent
+predictions. Chroma uses bilinear interpolation at eighth-pixel resolution.
+Deblocking between inter blocks uses strength 2 for nonzero luma
+coefficients, 1 for a motion difference of at least four quarter units
+on either axis and 0 otherwise. Intra boundaries retain the intra rules.
+
+## Memory and limits
+
 The [access limits](access.md) cap the picture at 120 × 68 macroblocks.
-The coded planes occupy at most 3,133,440 bytes, plus a fixed-size record
-per macroblock and the compressed access unit. A visible copy can occupy
-another 3,133,440 bytes. This path supports progressive 8-bit 4:2:0 with
+The reference and current picture each use at most 3,133,440 bytes of
+coded planes. The old reference is released before allocating the visible
+copy. One fixed-size record per macroblock, input metadata and compressed
+access units add to these costs. This path supports progressive 8-bit 4:2:0 with
 CAVLC. It does not handle CABAC, interlacing or 8×8 luma transforms.
 
 ## Verification
@@ -57,3 +87,13 @@ additional libx264 files up to 1920 × 1080.
 python3 -B fixtures/generate.py --local
 RATTLE_FIXTURES=fixtures/generated bash scripts/verify-smoke.sh
 ```
+
+
+The [predictive comparisons](../tests/picture/inter.py) cover every
+fractional phase, clipped edges, partition shapes, mixed subpartitions,
+skip runs and reference restarts. The 222 pictures have pinned FFmpeg
+digests. A missing reference, bad runs, malformed partitions and oversized
+vectors must fail. Live tests add moving and cropped content, multiple
+slices, frame number wraparound and IDR resets. Rattle checks skip
+containment, neighbor and tap address bounds, edge extension and rounded
+averages. Vector selection and exact filter behavior are tested separately.

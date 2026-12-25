@@ -1,5 +1,5 @@
 //! Reconstruct progressive AVC pictures in macroblock raster order.
-use crate::{access, cavlc, deblock, predict, transform};
+use crate::{motion, access, cavlc, deblock, predict, transform};
 use crate::avc::{Bits, Error};
 
 #[derive(Drop)]
@@ -15,6 +15,9 @@ pub struct Frame {
 // the luma bitstream visits the four quadrants of an 8x8 block together.
 #[derive(Clone, Copy)]
 pub(crate) struct Info {
+    pub intra: bool,
+    pub mx: [i32; 16],
+    pub my: [i32; 16],
     pub slice: usize,
     pub nz: [u8; 16],
     cb: [u8; 4],
@@ -119,11 +122,13 @@ fn modes(bits: &mut Bits, done: &[Info], m: &mut Info, cols: usize) -> Result<()
 }
 
 #[total]
-fn pattern(code: u32) -> Result<u8, Error> {
+fn pattern(code: u32, is_intra: bool) -> Result<u8, Error> {
     let intra = [47u8,31,15,0,23,27,29,30,7,11,13,14,39,43,45,46,16,3,5,10,12,19,21,26,
                  28,35,37,42,44,1,2,4,8,17,18,20,24,6,9,22,25,32,33,34,36,40,38,41];
     if code >= 48 { return Err(Error::Malformed); }
-    Ok(intra[code as usize])
+    let inter = [0u8,16,1,2,4,8,32,3,5,10,12,15,47,7,11,13,14,6,9,31,35,37,42,44,
+                 33,34,36,40,39,43,45,46,17,18,20,24,19,21,26,28,23,27,29,30,22,25,38,41];
+    Ok(if is_intra { intra[code as usize] } else { inter[code as usize] })
 }
 
 #[total]
@@ -205,7 +210,7 @@ fn luma(bits: &mut Bits, end: usize, f: &mut Frame, done: &[Info], m: &mut Info,
         let b = p / 4;
         let px = x + a*4;
         let py = y + b*4;
-        if kind == 0 {
+        if kind == 0 && m.intra {
             let corner = if b == 0 { if a == 0 { e.corner } else { e.top } }
                          else { a > 0 || e.left };
             let right = if b == 0 { if a == 3 { e.right } else { e.top } }
@@ -233,8 +238,10 @@ fn chroma(bits: &mut Bits, end: usize, f: &mut Frame, done: &[Info], m: &mut Inf
     let cols = f.width / 16;
     let e = edges(done.len(), m.slice, cols)?;
     if x > 960 || y > 544 { return Err(Error::Malformed); }
-    predict::fill(&mut f.cb, stride, x, y, 8, mode, e.left, e.top, e.corner, e.right)?;
-    predict::fill(&mut f.cr, stride, x, y, 8, mode, e.left, e.top, e.corner, e.right)?;
+    if m.intra {
+        predict::fill(&mut f.cb, stride, x, y, 8, mode, e.left, e.top, e.corner, e.right)?;
+        predict::fill(&mut f.cr, stride, x, y, 8, mode, e.left, e.top, e.corner, e.right)?;
+    }
     if coded == 0 { return Ok(()); }
     let cb = cavlc::read(bits, end, 4, 0)?;
     let cr = cavlc::read(bits, end, 4, 0)?;
@@ -260,16 +267,24 @@ fn chroma(bits: &mut Bits, end: usize, f: &mut Frame, done: &[Info], m: &mut Inf
 
 #[never_panics]
 fn macroblock(bits: &mut Bits, s: &access::Slice, f: &mut Frame, done: &[Info],
-              qp: &mut u8, offset: i8) -> Result<Info, Error> {
+              qp: &mut u8, offset: i8, reference: Option<&Frame>, skip: bool) -> Result<Info, Error> {
     let cols = f.width / 16;
     if cols == 0 || cols > 120 || done.len() >= 8160 { return Err(Error::Malformed); }
     let x = (done.len() % cols) * 16;
     let y = (done.len() / cols) * 16;
     let mut m = Info {
+        intra: true, mx: [0; 16], my: [0; 16],
         slice: s.first_mb as usize, nz: [0; 16], cb: [0; 4], cr: [0; 4], modes: [2; 16],
         qp: 0, qc: 0, disable: s.disable_filter, alpha: s.alpha_div2, beta: s.beta_div2,
     };
-    let kind = bits.ue()?;
+    let kind = if let Some(prev) = reference {
+        let code = if skip { 0 } else { bits.ue()? };
+        if code < 5 {
+            m.intra = false;
+            motion::predict(bits, if skip { 5 } else { code }, prev, f, done, &mut m)?;
+            0
+        } else { code - 5 }
+    } else { bits.ue()? };
     if kind > 25 { return Err(Error::Malformed); }
     if kind == 25 {
         m.qc = transform::chroma_qp(0, offset).map_err(range)?;
@@ -284,15 +299,16 @@ fn macroblock(bits: &mut Bits, s: &access::Slice, f: &mut Frame, done: &[Info],
         m.cr = [16; 4];
         return Ok(m);
     }
-    if kind == 0 { modes(bits, done, &mut m, cols)?; }
-    let mode = bits.ue()?;
+    if m.intra && kind == 0 { modes(bits, done, &mut m, cols)?; }
+    let mode = if m.intra { bits.ue()? } else { 0 };
     if mode > 3 { return Err(Error::Malformed); }
-    let cbp = if kind == 0 { pattern(bits.ue()?)? } else {
+    let cbp = if skip { 0 } else if kind == 0 { pattern(bits.ue()?, m.intra)? } else {
         (if kind > 12 { 15 } else { 0 }) + 16 * (((kind - 1) / 4) % 3) as u8
     };
     if kind != 0 || cbp != 0 { *qp = next_qp(*qp, bits.ue()?)?; }
     m.qp = *qp;
     m.qc = transform::chroma_qp(*qp, offset).map_err(range)?;
+    if !m.intra && cbp == 0 { return Ok(m); }
     luma(bits, s.end_bit, f, done, &mut m, x, y, kind, cbp)?;
     chroma(bits, s.end_bit, f, done, &mut m, x/2, y/2, mode as u8, cbp/16)?;
     Ok(m)
@@ -306,9 +322,17 @@ fn coverage(start: usize, limit: usize, count: usize, done: usize) -> Result<(),
     Ok(())
 }
 
+#[total]
+fn skip_run(value: u32, index: usize, end: usize) -> Result<usize, Error>
+    ensures { (n : _) → result ≡ Ok n → (n ≡ value) × (index + n ≤ end) }
+{
+    if index >= end || value as usize > end - index { return Err(Error::Malformed); }
+    Ok(value as usize)
+}
+
 /// Decode every slice in the unit. A failure never exposes a partial picture.
 #[never_panics]
-pub fn decode(unit: &access::Unit) -> Result<Frame, Error> {
+fn reconstruct(unit: &access::Unit, reference: Option<&Frame>) -> Result<Frame, Error> {
     let c = unit.config;
     let width = c.coded_width as usize;
     let height = c.coded_height as usize;
@@ -316,7 +340,7 @@ pub fn decode(unit: &access::Unit) -> Result<Frame, Error> {
        width % 16 != 0 || height % 16 != 0 || c.chroma_offset < -12 || c.chroma_offset > 12 {
         return Err(Error::Unsupported);
     }
-    if !unit.packet.sync { return Err(Error::Unsupported); }
+    if unit.packet.sync != reference.is_none() { return Err(Error::Malformed); }
     let area = width * height;
     let mut f = Frame { width, height, y: vec![0; area], cb: vec![0; area/4], cr: vec![0; area/4] };
     let count = area / 256;
@@ -324,14 +348,24 @@ pub fn decode(unit: &access::Unit) -> Result<Frame, Error> {
     let slices = &unit.slices;
     for i in 0..slices.len() {
         let s = &slices[i];
-        if s.idr_pic_id.is_none() || s.qp > 51 { return Err(Error::Malformed); }
+        if s.idr_pic_id.is_some() != unit.packet.sync || s.qp > 51 { return Err(Error::Malformed); }
         let limit = if i+1 < slices.len() { slices[i+1].first_mb as usize } else { count };
         coverage(s.first_mb as usize, limit, count, done.len())?;
         let mut bits = Bits { bytes: &s.rbsp, pos: s.start_bit };
         let mut qp = s.qp;
-        for _ in done.len()..limit {
-            if bits.pos >= s.end_bit { return Err(Error::Malformed); }
-            let m = macroblock(&mut bits, s, &mut f, &done, &mut qp, c.chroma_offset as i8)?;
+        // A nonzero skip run is followed by one coded MB or the slice end.
+        let mut run = 0usize;
+        let mut need_run = true;
+        for i in done.len()..limit {
+            if run == 0 && bits.pos >= s.end_bit { return Err(Error::Malformed); }
+            if reference.is_some() && need_run {
+                run = skip_run(bits.ue()?, i, limit)?;
+                need_run = false;
+            }
+            let skip = run != 0;
+            if skip { run -= 1; } else { need_run = true; }
+            let m = macroblock(&mut bits, s, &mut f, &done, &mut qp, c.chroma_offset as i8,
+                               reference, skip)?;
             done.push(m);
         }
         if bits.pos != s.end_bit || done.len() != limit { return Err(Error::Malformed); }
@@ -369,4 +403,43 @@ pub fn visible(f: &Frame, c: access::Config) -> Result<Vec<u8>, Error> {
     crop(&mut out, &f.cb, f.width/2, x/2, y/2, w/2, h/2)?;
     crop(&mut out, &f.cr, f.width/2, x/2, y/2, w/2, h/2)?;
     Ok(out)
+}
+
+/// One decoder per access stream. Store a single filtered, uncropped picture.
+/// An IDR discards the old reference before allocation. Failure clears it too.
+#[derive(Drop)]
+pub struct Decoder {
+    reference: Option<Frame>,
+    track: u32,
+    expected: u32,
+}
+
+impl Decoder {
+    #[total]
+    pub fn new() -> Self {
+        Self { reference: None, track: 0, expected: 0 }
+    }
+
+    #[never_panics]
+    pub fn next(&mut self, unit: &access::Unit) -> Result<Vec<u8>, Error> {
+        let mut prev = self.reference.take();
+        let first = unit.slices.first().ok_or(Error::Malformed)?;
+        let c = unit.config;
+        if unit.packet.sync {
+            prev = None;
+            if first.frame_num != 0 { return Err(Error::Malformed); }
+        } else if prev.is_none() || self.track != c.track || self.expected != first.frame_num {
+            return Err(Error::Malformed);
+        }
+        if c.frame_bits < 4 || c.frame_bits > 16 { return Err(Error::Malformed); }
+        let modulus = 1u32 << c.frame_bits;
+        if first.frame_num >= modulus { return Err(Error::Malformed); }
+        let f = reconstruct(unit, prev.as_ref())?;
+        drop(prev);
+        let data = visible(&f, c)?;
+        self.reference = Some(f);
+        self.track = c.track;
+        self.expected = (first.frame_num + 1) % modulus;
+        Ok(data)
+    }
 }

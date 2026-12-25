@@ -184,6 +184,20 @@ fn line(plane: &mut [u8], stride: usize, x: usize, y: usize, vertical: bool,
     Ok(())
 }
 
+// Every inter block shares the single L0 reference. Only differences
+// of at least one luma sample in either component change the strength.
+#[total]
+fn strength(p: &Info, q: &Info, pi: usize, qi: usize, external: bool) -> Result<u8, Error>
+    ensures { (n : _) → result ≡ Ok n → (n ≤ 4) × (pi < 16) × (qi < 16) }
+{
+    if pi >= 16 || qi >= 16 { return Err(Error::Malformed); }
+    if p.intra || q.intra { return Ok(if external { 4 } else { 3 }); }
+    if p.nz[pi] != 0 || q.nz[qi] != 0 { return Ok(2); }
+    let dx = p.mx[pi] as i64 - q.mx[qi] as i64;
+    let dy = p.my[pi] as i64 - q.my[qi] as i64;
+    Ok(if dx < -3 || dx > 3 || dy < -3 || dy > 3 { 1 } else { 0 })
+}
+
 // Each four-sample luma segment shares its strength with the corresponding
 // two samples in both chroma planes. Only luma edges 0 and 2 align to a
 // chroma block boundary in 4:2:0.
@@ -198,7 +212,11 @@ fn edge(out: &mut Frame, p: &Info, q: &Info, x: usize, y: usize,
     let stride = out.width;
     for k in 0..4 {
         if x >= 1920 || y >= 1088 || e >= 4 { return Err(Error::Malformed); }
-        let bs = if e == 0 { 4 } else { 3 };
+        let prev = (e + 3) % 4;
+        let pi = if vertical { 4*k + prev } else { 4*prev + k };
+        let qi = if vertical { 4*k + e } else { 4*e + k };
+        let bs = strength(p, q, pi, qi, e == 0)?;
+        if bs == 0 { continue; }
         let xx = x + if vertical { 4*e } else { 4*k };
         let yy = y + if vertical { 4*k } else { 4*e };
         if l.alpha != 0 {

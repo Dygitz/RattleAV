@@ -11,6 +11,7 @@ mod cavlc;
 mod transform;
 mod predict;
 mod deblock;
+mod motion;
 mod picture;
 
 use std::fs::File;
@@ -24,11 +25,15 @@ fn main() -> u8 {
     for track in &m.tracks {
         if track.handler != movie::VIDE { continue; }
         let Ok(mut stream) = access::read(&mut walker, m.timescale, track) else { return 1 };
+        // A seek that bypassed the IDR must not decode a P picture.
+        if std::env::args().nth(2).is_some() {
+            if !matches!(stream.next(&mut walker), Ok(Some(_))) { return 2; }
+        }
+        let mut decoder = picture::Decoder::new();
         loop {
             let Ok(next) = stream.next(&mut walker) else { return 1 };
             let Some(unit) = next else { return 0 };
-            let Ok(frame) = picture::decode(&unit) else { return 1 };
-            let Ok(data) = picture::visible(&frame, unit.config) else { return 1 };
+            let Ok(data) = decoder.next(&unit) else { return 1 };
             if io::stdout().write_all(&data).is_err() { return 2; }
         }
     }

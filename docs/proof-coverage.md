@@ -98,7 +98,9 @@ FFmpeg. Callers provide neighbor counts, block modes and predictions.
 The [picture decoder](picture.md) checks slice ranges, raster positions
 and the bounds of reference reads. The [predictors](../src/predict.rt)
 prove rounding and clipping properties. The [filter](../src/deblock.rt)
-checks edge addresses and threshold indices. [Whole-picture tests](../tests/picture/check.py)
+checks edge addresses and threshold indices. The [motion code](../src/motion.rt)
+bounds neighboring cells and interpolation taps, checks edge extension
+and proves rounded means. The decoder bounds each skip run to its slice. [Whole-picture tests](../tests/picture/check.py)
 compare all visible samples with FFmpeg. Complete decoding equivalence
 remains a test claim.
 
