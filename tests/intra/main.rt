@@ -1,0 +1,28 @@
+mod reader;
+mod boxes;
+mod avc;
+mod layout;
+mod intra;
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(mut file) = File::open(path) else { return 3 };
+    let Ok(meta) = file.metadata() else { return 3 };
+    if meta.len() > intra::LIMIT as u64 { return 5; }
+    let mut data = vec![0u8; meta.len() as usize];
+    if file.read_exact(&mut data).is_err() { return 3; }
+    match intra::decode(&data) {
+        Ok(image) => {
+            let mut out = io::stdout();
+            if out.write_all(&image.y).is_err() || out.write_all(&image.cb).is_err()
+                || out.write_all(&image.cr).is_err() { return 3; }
+            0
+        }
+        Err(avc::Error::Unsupported) => 5,
+        Err(_) => 4,
+    }
+}

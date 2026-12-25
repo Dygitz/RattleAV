@@ -8,10 +8,11 @@ The [shared layouts](docs/layout.md) support [PCM WAV](docs/wav.md),
 [truecolor PNG](docs/png.md), [2× downscaling](docs/scale.md) and
 [FLAC to WAV conversion](docs/flac.md).
 
-The next independent experiments cover
-[fragmented MP4](https://github.com/Dygitz/RattleAV/issues/27),
-[WebM inspection](https://github.com/Dygitz/RattleAV/issues/28) and
-[one H.264 intra frame](https://github.com/Dygitz/RattleAV/issues/29).
+Use the [fragmented MP4 reader](docs/fragments.md) to inspect packet ranges
+or [rattleprobe](docs/webm.md) to inspect WebM tracks. The
+[H.264 experiment](docs/intra.md) decodes one intra picture.
+The next experiments are [local HLS packaging](https://github.com/Dygitz/RattleAV/issues/30)
+and [encoder evaluation](https://github.com/Dygitz/RattleAV/issues/31).
 
 ## [v0.1 · Inspect MP4 files](https://github.com/Dygitz/RattleAV/milestone/1)
 

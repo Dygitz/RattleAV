@@ -64,6 +64,14 @@ the accepted tick rate times the tick period in nanoseconds is one billion.
 Tests check field decoding, track selection and JSON output. The probe
 skips Cluster payloads and makes no claim about media block validity.
 
+## H.264 intra reconstruction
+
+The [intra decoder](intra.md) checks cursor progress, dimensions, rounded
+means, clipping, individual plane writes and returned plane lengths.
+Tests compare Y, Cb and Cr separately with a pinned FFmpeg decode.
+Proving that traversal covers each pixel once and reads the correct
+neighboring samples remains open.
+
 ## Contract map
 
 Read each `ensures` in the linked source with its function signature.

@@ -1,0 +1,311 @@
+//! One small Baseline IDR from an Annex B access unit. See docs/intra.md.
+use crate::avc::{unescape, Bits, Error};
+use crate::layout;
+ghost { from native.List use set };
+
+pub const LIMIT: usize = 65536;
+
+#[derive(Drop)]
+pub struct Picture {
+    pub planes: layout::Yuv420,
+    pub y: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+}
+
+#[never_panics]
+fn nal(input: &[u8], cursor: &mut usize, header: u8) -> Result<Vec<u8>, Error>
+    ensures {
+        (b : _) → result ≡ Ok b →
+        (cursor.old + 5 < cursor.new) × (cursor.new ≤ length input.now)
+    }
+{
+    let start = *cursor;
+    if start > input.len() || input.len() - start < 6 { return Err(Error::Malformed); }
+    if &input[start..start + 4] != b"\x00\x00\x00\x01" || input[start + 4] != header {
+        return Err(Error::Unsupported);
+    }
+    let mut end = start + 5;
+    while end <= input.len() && input.len() - end >= 4 {
+        if &input[end..end + 4] == b"\x00\x00\x00\x01" { break; }
+        end += 1;
+    }
+    if end > input.len() { return Err(Error::Malformed); }
+    if input.len() - end < 4 { end = input.len(); }
+    if end <= start + 5 { return Err(Error::Malformed); }
+    *cursor = end;
+    unescape(&input[start + 5..end])
+}
+
+#[never_panics]
+fn sequence(data: &[u8]) -> Result<(usize, usize), Error>
+    ensures {
+        (s : _) → result ≡ Ok s → (0 < s.0) × (s.0 ≤ 8) × (0 < s.1) × (s.1 ≤ 8)
+    }
+{
+    let mut b = Bits { bytes: data, pos: 0 };
+    // Constrained Baseline, level 1, SPS 0, 4-bit frame_num, POC type 2.
+    if b.bits(24)? != 0x42c00a || b.ue()? != 0 || b.ue()? != 0 || b.ue()? != 2 ||
+       b.ue()? != 1 || b.bit()? { return Err(Error::Unsupported); }
+    let x = b.ue()? as usize;
+    let y = b.ue()? as usize;
+    // Progressive only. No cropping or VUI.
+    if x >= 8 || y >= 8 || b.bits(4)? != 12 { return Err(Error::Unsupported); }
+    b.trailing()?;
+    Ok((x + 1, y + 1))
+}
+
+#[never_panics]
+fn parameters(data: &[u8]) -> Result<(), Error> {
+    let mut b = Bits { bytes: data, pos: 0 };
+    // PPS/SPS 0, CAVLC, no slice groups, default reference counts and weights.
+    if b.ue()? != 0 || b.ue()? != 0 || b.bits(2)? != 0 || b.ue()? != 0 ||
+       b.ue()? != 0 || b.ue()? != 0 || b.bits(3)? != 0 {
+        return Err(Error::Unsupported);
+    }
+    // se(+22) is ue(43), giving QP 48. Deblocking control is present.
+    if b.ue()? != 43 || b.ue()? != 0 || b.ue()? != 0 || b.bits(3)? != 4 {
+        return Err(Error::Unsupported);
+    }
+    b.trailing()
+}
+
+#[derive(Clone, Copy)]
+enum Dc { Zero, Plus, Minus }
+
+#[derive(Drop)]
+enum Block {
+    Pcm(Vec<u8>),
+    Predicted(u32, u32, Dc),
+}
+
+// Only a nonzero coefficient at scan position zero is permitted. Neighboring
+// I_PCM contributes 16 to nC and every supported predicted block contributes 0
+// (no AC). Hence the only contexts are 0, 8 and 16.
+#[never_panics]
+fn residual(b: &mut Bits, wide: bool) -> Result<Dc, Error> {
+    if wide {
+        match b.bits(6)? {
+            3 => return Ok(Dc::Zero),
+            1 => {}
+            _ => return Err(Error::Unsupported),
+        }
+    } else {
+        if b.bit()? { return Ok(Dc::Zero); }
+        if !b.bit()? { return Err(Error::Unsupported); }
+    }
+    let negative = b.bit()?;
+    if !b.bit()? { return Err(Error::Unsupported); } // total_zeros = 0
+    Ok(if negative { Dc::Minus } else { Dc::Plus })
+}
+
+#[never_panics]
+fn slice(data: &[u8], cols: usize, rows: usize) -> Result<Vec<Block>, Error> {
+    if cols == 0 || cols > 8 || rows == 0 || rows > 8 { return Err(Error::Malformed); }
+    let mut b = Bits { bytes: data, pos: 0 };
+    // One IDR I slice, no long-term marking, QP delta 0, deblocking disabled.
+    if b.ue()? != 0 || !matches!(b.ue()?, 2 | 7) || b.ue()? != 0 || b.bits(4)? != 0 ||
+       b.ue()? != 0 || b.bits(2)? != 0 || b.ue()? != 0 || b.ue()? != 1 {
+        return Err(Error::Unsupported);
+    }
+    let mut blocks = Vec::new();
+    for i in 0..cols * rows {
+        let kind = b.ue()?;
+        if kind == 25 {
+            while b.pos % 8 != 0 {
+                if b.bit()? { return Err(Error::Malformed); }
+            }
+            let mut pcm = Vec::with_capacity(384);
+            for _ in 0..384 {
+                let v = b.bits(8)?;
+                if v > 255 { return Err(Error::Malformed); }
+                pcm.push(v as u8);
+            }
+            blocks.push(Block::Pcm(pcm));
+        } else {
+            if kind < 1 || kind > 3 { return Err(Error::Unsupported); }
+            let chroma = b.ue()?;
+            if chroma > 2 || b.ue()? != 0 { return Err(Error::Unsupported); }
+            let left = i % cols != 0;
+            let top = i >= cols;
+            if (!top && (kind == 1 || chroma == 2)) || (!left && (kind == 2 || chroma == 1)) {
+                return Err(Error::Malformed);
+            }
+            if i != blocks.len() { return Err(Error::Malformed); }
+            let wide = (left && i > 0 && matches!(&blocks[i - 1], Block::Pcm(_))) ||
+                       (top && matches!(&blocks[i - cols], Block::Pcm(_)));
+            blocks.push(Block::Predicted(kind, chroma, residual(&mut b, wide)?));
+        }
+    }
+    b.trailing()?;
+    Ok(blocks)
+}
+
+// At QP 48 the inverse Hadamard of the DC-only input is constant. Each
+// 4x4 block receives +/-640, hence a rounded spatial residual of +/-10.
+#[total]
+fn clip(value: u8, dc: Dc) -> u8
+    ensures {
+        elim dc [
+          types.Zero ↦ result ≡ value
+        | types.Plus ↦ ((value ≤ 245 → result ≡ value + 10) × (245 < value → result ≡ 255))
+        | types.Minus ↦ result ≡ value - 10
+        ]
+    }
+{
+    match dc {
+        Dc::Zero => value,
+        Dc::Plus => value.saturating_add(10),
+        Dc::Minus => value.saturating_sub(10),
+    }
+}
+
+#[total]
+fn offset(stride: usize, x: usize, y: usize, len: usize) -> Result<usize, Error>
+    ensures { (i : _) → result ≡ Ok i → (i ≡ y * stride + x) × (x < stride) × (i < len) }
+{
+    if x >= stride || stride > 128 || y >= 128 { return Err(Error::Malformed); }
+    let i = y * stride + x;
+    if i >= len { return Err(Error::Malformed); }
+    Ok(i)
+}
+
+#[total]
+fn read(data: &[u8], stride: usize, x: usize, y: usize) -> Result<u8, Error> {
+    Ok(data[offset(stride, x, y, data.len())?])
+}
+
+#[total]
+fn put(data: &mut [u8], stride: usize, x: usize, y: usize, value: u8) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt → (x < stride) × (y * stride + x < length data.old)
+        × (data.new ≡ set data.old (y * stride + x) value)
+    }
+{
+    data[offset(stride, x, y, data.len())?] = value;
+    Ok(())
+}
+
+#[total]
+fn rounded(sum: u16, n: u16) -> Result<u8, Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (n ≡ 0 → v ≡ 128) × (0 < n → v ≡ (sum + n / 2) / n)
+    }
+{
+    if n == 0 { return Ok(128); }
+    if n > 32 || sum > 255 * n { return Err(Error::Malformed); }
+    let value = (sum + n / 2) / n;
+    if value > 255 { return Err(Error::Malformed); }
+    Ok(value as u8)
+}
+
+// Luma uses one mean per macroblock. Chroma chooses top/left samples
+// separately for each of its four 4x4 quadrants.
+#[never_panics]
+fn dc(data: &[u8], stride: usize, x: usize, y: usize, dx: usize, dy: usize, luma: bool)
+    -> Result<u8, Error>
+{
+    if x >= 128 || y >= 128 || dx >= 16 || dy >= 16 { return Err(Error::Malformed); }
+    let side = if luma { 16 } else { 4 };
+    let top = y > 0 && (luma || x == 0 || dy == 0 || dx != 0);
+    let left = x > 0 && (luma || y == 0 || dx == 0 || dy != 0);
+    let mut sum = 0u16;
+    for i in 0..side {
+        if sum > 8160 { return Err(Error::Malformed); }
+        if top && y > 0 { sum += read(data, stride, x + dx + i, y - 1)? as u16; }
+        if left && x > 0 { sum += read(data, stride, x - 1, y + dy + i)? as u16; }
+    }
+    let n = (if top { side } else { 0 }) + (if left { side } else { 0 });
+    rounded(sum, n as u16)
+}
+
+#[never_panics]
+fn paint(data: &mut [u8], stride: usize, col: usize, row: usize, component: usize, mb: &Block)
+    -> Result<(), Error>
+{
+    if col >= 8 || row >= 8 || component > 2 { return Err(Error::Malformed); }
+    let luma = component == 0;
+    let side = if luma { 16 } else { 8 };
+    let x = col * side;
+    let y = row * side;
+    match mb {
+        Block::Pcm(samples) => {
+            let base = if luma { 0 } else if component == 1 { 256 } else { 320 };
+            for j in 0..side {
+                for i in 0..side {
+                    let value = *samples.get(base + j * side + i).ok_or(Error::Malformed)?;
+                    put(data, stride, x + i, y + j, value)?;
+                }
+            }
+        }
+        Block::Predicted(kind, chroma, residual) => {
+            // Normalize the two syntax tables to vertical=1, horizontal=2, DC=3.
+            let mode = if luma { *kind } else {
+                match *chroma { 1 => 2, 2 => 1, _ => 3 }
+            };
+            let delta = if luma { *residual } else { Dc::Zero };
+            let mut means = [128u8; 4];
+            if mode == 3 {
+                means[0] = dc(data, stride, x, y, 0, 0, luma)?;
+                if !luma {
+                    means[1] = dc(data, stride, x, y, 4, 0, false)?;
+                    means[2] = dc(data, stride, x, y, 0, 4, false)?;
+                    means[3] = dc(data, stride, x, y, 4, 4, false)?;
+                }
+            }
+            for j in 0..side {
+                for i in 0..side {
+                    let prediction = match mode {
+                        1 if y > 0 => read(data, stride, x + i, y - 1)?,
+                        2 if x > 0 => read(data, stride, x - 1, y + j)?,
+                        3 => {
+                            let k = if luma { 0 } else { (j / 4) * 2 + i / 4 };
+                            *means.get(k).ok_or(Error::Malformed)?
+                        }
+                        _ => return Err(Error::Malformed),
+                    };
+                    put(data, stride, x + i, y + j, clip(prediction, delta))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+pub fn decode(input: &[u8]) -> Result<Picture, Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (length p.y ≡ p.planes.y.extent) × (length p.cb ≡ p.planes.cb.extent)
+        × (length p.cr ≡ p.planes.cr.extent)
+    }
+{
+    if input.len() > LIMIT { return Err(Error::Unsupported); }
+    let mut cursor = 0;
+    let (cols, rows) = sequence(&nal(input, &mut cursor, 0x67)?)?;
+    parameters(&nal(input, &mut cursor, 0x68)?)?;
+    let idr = nal(input, &mut cursor, 0x65)?;
+    if cursor != input.len() { return Err(Error::Unsupported); }
+    let blocks = slice(&idr, cols, rows)?;
+    let width = cols * 16;
+    let height = rows * 16;
+    let n = width * height;
+    let planes = layout::yuv420(width, height, [width, width / 2, width / 2], [n, n / 4, n / 4])
+        .map_err(|_| Error::Malformed)?;
+    let mut y = vec![0u8; n];
+    let mut cb = vec![0u8; n / 4];
+    let mut cr = vec![0u8; n / 4];
+    for j in 0..rows {
+        for i in 0..cols {
+            let mb = blocks.get(j * cols + i).ok_or(Error::Malformed)?;
+            paint(&mut y, width, i, j, 0, mb)?;
+            paint(&mut cb, width / 2, i, j, 1, mb)?;
+            paint(&mut cr, width / 2, i, j, 2, mb)?;
+        }
+    }
+    if y.len() != planes.y.extent || cb.len() != planes.cb.extent || cr.len() != planes.cr.extent {
+        return Err(Error::Malformed);
+    }
+    Ok(Picture { planes, y, cb, cr })
+}
