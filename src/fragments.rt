@@ -1,0 +1,370 @@
+//! Read one initialization movie and a sequence of moof/mdat pairs.
+//! Packet addresses use the file containing the media, times use the track clock.
+use crate::boxes::{self, Span, Walker};
+use crate::{movie, sample};
+
+const TRAK: u32 = 0x7472616b;
+const MVEX: u32 = 0x6d766578;
+const TREX: u32 = 0x74726578;
+const MOOF: u32 = 0x6d6f6f66;
+const MDAT: u32 = 0x6d646174;
+const MFHD: u32 = 0x6d666864;
+const TRAF: u32 = 0x74726166;
+const TFHD: u32 = 0x74666864;
+const TFDT: u32 = 0x74666474;
+const TRUN: u32 = 0x7472756e;
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Malformed,
+    Unsupported,
+    Io,
+    Limit,
+    Range,
+    Time,
+}
+
+#[derive(Drop)]
+pub struct Packet {
+    pub dts: u64,
+    pub pts: i128,
+    pub duration: u32,
+    pub sync: bool,
+    pub offset: u64,
+    pub size: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Defaults {
+    duration: u32,
+    size: u32,
+    flags: u32,
+}
+
+#[derive(Drop)]
+pub struct Track {
+    pub id: u32,
+    pub timescale: u32,
+    pub packets: Vec<Packet>,
+    defaults: Option<Defaults>,
+    last_sequence: Option<u32>,
+    next_dts: u64,
+}
+
+#[total]
+fn error(e: boxes::Error) -> Error {
+    match e {
+        boxes::Error::Io => Error::Io,
+        _ => Error::Malformed,
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn required(w: &mut Walker, parent: Span, tag: u32) -> Result<Span, Error> {
+    w.child(parent, tag).map_err(error)?.ok_or(Error::Malformed)
+}
+
+#[derive(Drop)]
+struct Fields {
+    body: Span,
+    pos: u64,
+}
+
+impl Fields {
+    #[unconfined]
+    #[never_panics]
+    fn word(&mut self, w: &mut Walker) -> Result<u32, Error>
+        ensures { (n : _) → result ≡ Ok n → self.new.pos ≡ self.old.pos + 4 }
+    {
+        let mut bytes = [0u8; 4];
+        w.read_at(self.body, self.pos, &mut bytes).map_err(error)?;
+        self.pos += 4;
+        Ok(u32::from_be_bytes(bytes))
+    }
+
+    #[unconfined]
+    #[never_panics]
+    fn wide(&mut self, w: &mut Walker) -> Result<u64, Error> {
+        Ok((self.word(w)? as u64) << 32 | self.word(w)? as u64)
+    }
+
+    #[total]
+    fn finish(&self) -> Result<(), Error> {
+        if self.body.start > self.body.end || self.pos != self.body.end - self.body.start {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn initialize(w: &mut Walker, moov: Span) -> Result<Vec<Track>, Error> {
+    let mvex = required(w, moov, MVEX)?;
+    let mut tracks: Vec<Track> = Vec::new();
+    let mut at = moov.start;
+    while at < moov.end {
+        let h = w.next(moov, at).map_err(error)?;
+        at = h.body.end;
+        if h.kind != TRAK { continue; }
+        if tracks.len() >= 64 { return Err(Error::Limit); }
+        let track = movie::read_track(w, h.body).map_err(|e| match e {
+            movie::Error::Box(boxes::Error::Io) => Error::Io,
+            movie::Error::UnsupportedHandler | movie::Error::UnsupportedVersion => Error::Unsupported,
+            _ => Error::Malformed,
+        })?;
+        for t in &tracks {
+            if t.id == track.id { return Err(Error::Malformed); }
+        }
+        if w.child(h.body, 0x65647473).map_err(error)?.is_some() { return Err(Error::Unsupported); }
+        sample::read(w, &track).map_err(|e| match e {
+            sample::Error::Io => Error::Io,
+            sample::Error::Malformed => Error::Malformed,
+            sample::Error::Unsupported => Error::Unsupported,
+        })?;
+        // No ordinary samples may be silently omitted from the initialization movie.
+        let minf = required(w, track.mdia, 0x6d696e66)?;
+        let table = required(w, minf, 0x7374626c)?;
+        if w.child(table, 0x73747a32).map_err(error)?.is_some() { return Err(Error::Unsupported); }
+        let sizes = required(w, table, 0x7374737a)?;
+        let mut s = Fields { body: sizes, pos: 0 };
+        if s.word(w)? != 0 || s.word(w)? != 0 || s.word(w)? != 0 { return Err(Error::Unsupported); }
+        s.finish()?;
+        tracks.push(Track {
+            id: track.id, timescale: track.timescale, packets: Vec::new(),
+            defaults: None, last_sequence: None, next_dts: 0,
+        });
+    }
+    if tracks.is_empty() { return Err(Error::Malformed); }
+    at = mvex.start;
+    while at < mvex.end {
+        let h = w.next(mvex, at).map_err(error)?;
+        at = h.body.end;
+        if h.kind != TREX { continue; }
+        let mut f = Fields { body: h.body, pos: 0 };
+        if f.word(w)? != 0 { return Err(Error::Unsupported); }
+        let id = f.word(w)?;
+        if f.word(w)? != 1 { return Err(Error::Unsupported); }
+        let defaults = Defaults { duration: f.word(w)?, size: f.word(w)?, flags: f.word(w)? };
+        f.finish()?;
+        let mut found = false;
+        for track in &mut tracks {
+            if track.id == id {
+                if track.defaults.is_some() { return Err(Error::Malformed); }
+                track.defaults = Some(defaults);
+                found = true;
+            }
+        }
+        if !found { return Err(Error::Malformed); }
+    }
+    for track in &tracks {
+        if track.defaults.is_none() { return Err(Error::Malformed); }
+    }
+    Ok(tracks)
+}
+
+/// Interpret a trun data_offset as signed two's complement relative to the base.
+#[total]
+fn shifted(base: u64, raw: u32) -> Result<u64, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (raw < 2 ^ 31 → n ≡ base + raw) × (2 ^ 31 ≤ raw → n + 2 ^ 32 ≡ base + raw)
+    }
+{
+    if raw < 0x80000000 {
+        base.checked_add(raw as u64).ok_or(Error::Range)
+    } else {
+        base.checked_sub(0x100000000 - raw as u64).ok_or(Error::Range)
+    }
+}
+
+#[total]
+fn composition(raw: u32, signed: bool) -> i64
+    ensures { signed ≡ false → result ≡ pos raw }
+    ensures { raw < 2 ^ 31 → result ≡ pos raw }
+    ensures { signed ≡ true → 2 ^ 31 ≤ raw → result ≡ pos raw -ℤ pos (2 ^ 32) }
+{
+    if signed && raw >= 0x80000000 { raw as i64 - 0x100000000 } else { raw as i64 }
+}
+
+#[derive(Drop)]
+struct Cursor {
+    offset: u64,
+    dts: u64,
+}
+
+#[total]
+fn advance(cursor: &mut Cursor, media: Span, fields: Defaults, cto: i64) -> Result<Packet, Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (p.offset ≡ cursor.old.offset) × (p.size ≡ fields.size) × (0 < p.size)
+        × (media.start ≤ p.offset) × (cursor.new.offset ≡ p.offset + p.size)
+        × (cursor.new.offset ≤ media.end) × (p.dts ≡ cursor.old.dts)
+        × (p.pts ≡ pos p.dts +ℤ cto) × (p.duration ≡ fields.duration)
+        × (0 < p.duration) × (cursor.new.dts ≡ p.dts + p.duration)
+    }
+{
+    let offset = cursor.offset;
+    let dts = cursor.dts;
+    if fields.size == 0 || fields.duration == 0 { return Err(Error::Malformed); }
+    if offset < media.start || offset > media.end || fields.size as u64 > media.end - offset {
+        return Err(Error::Range);
+    }
+    if fields.duration as u64 > u64::MAX - dts { return Err(Error::Time); }
+    cursor.offset += fields.size as u64;
+    cursor.dts += fields.duration as u64;
+    Ok(Packet { dts, pts: dts as i128 + cto as i128, duration: fields.duration,
+                sync: fields.flags & 0x10000 == 0, offset, size: fields.size })
+}
+
+#[unconfined]
+#[never_panics]
+fn run(w: &mut Walker, body: Span, media: Span, base: u64, defaults: Defaults,
+       cursor: &mut Cursor, packets: &mut Vec<Packet>, budget: &mut u32) -> Result<(), Error> {
+    let mut f = Fields { body, pos: 0 };
+    let flags = f.word(w)?;
+    if flags & !0x01000f05 != 0 { return Err(Error::Unsupported); }
+    if flags & 0x404 == 0x404 { return Err(Error::Malformed); }
+    let count = f.word(w)?;
+    if count == 0 { return Err(Error::Unsupported); }
+    if count > *budget { return Err(Error::Limit); }
+    *budget -= count;
+    if flags & 1 != 0 { cursor.offset = shifted(base, f.word(w)?)?; }
+    let first = if flags & 4 != 0 { f.word(w)? } else { defaults.flags };
+    for i in 0..count {
+        let duration = if flags & 0x100 != 0 { f.word(w)? } else { defaults.duration };
+        let size = if flags & 0x200 != 0 { f.word(w)? } else { defaults.size };
+        let bits = if flags & 0x400 != 0 { f.word(w)? } else if i == 0 { first } else { defaults.flags };
+        let cto = if flags & 0x800 != 0 { composition(f.word(w)?, flags >> 24 == 1) } else { 0 };
+        let fields = Defaults { duration, size, flags: bits };
+        packets.push(advance(cursor, media, fields, cto)?);
+    }
+    f.finish()
+}
+
+#[unconfined]
+#[never_panics]
+fn traf(w: &mut Walker, body: Span, media: Span, moof: u64, seq: u32,
+        tracks: &mut [Track], budget: &mut u32) -> Result<(), Error> {
+    let mut h = Fields { body: required(w, body, TFHD)?, pos: 0 };
+    let flags = h.word(w)?;
+    let id = h.word(w)?;
+    // Require an unambiguous base. No implicit chaining between traf boxes.
+    if flags & !0x2003b != 0 { return Err(Error::Unsupported); }
+    let base = match flags & 0x20001 {
+        1 => h.wide(w)?,
+        0x20000 => moof,
+        _ => return Err(Error::Unsupported),
+    };
+    if flags & 2 != 0 && h.word(w)? != 1 { return Err(Error::Unsupported); }
+    let mut time = Fields { body: required(w, body, TFDT)?, pos: 0 };
+    let dts = match time.word(w)? {
+        0 => time.word(w)? as u64,
+        0x01000000 => time.wide(w)?,
+        _ => return Err(Error::Unsupported),
+    };
+    time.finish()?;
+    for t in tracks {
+        if t.id != id { continue; }
+        if t.last_sequence == Some(seq) { return Err(Error::Malformed); }
+        if dts < t.next_dts { return Err(Error::Time); }
+        let mut defaults = t.defaults.ok_or(Error::Malformed)?;
+        if flags & 8 != 0 { defaults.duration = h.word(w)?; }
+        if flags & 16 != 0 { defaults.size = h.word(w)?; }
+        if flags & 32 != 0 { defaults.flags = h.word(w)?; }
+        h.finish()?;
+        let mut cursor = Cursor { offset: base, dts };
+        let mut at = body.start;
+        let mut seen = false;
+        while at < body.end {
+            let item = w.next(body, at).map_err(error)?;
+            at = item.body.end;
+            match item.kind {
+                TFHD | TFDT => {}
+                TRUN => {
+                    run(w, item.body, media, base, defaults, &mut cursor, &mut t.packets, budget)?;
+                    seen = true;
+                }
+                _ => return Err(Error::Unsupported),
+            }
+        }
+        if !seen { return Err(Error::Malformed); }
+        t.last_sequence = Some(seq);
+        t.next_dts = cursor.dts;
+        return Ok(());
+    }
+    Err(Error::Malformed)
+}
+
+#[unconfined]
+#[never_panics]
+fn media(w: &mut Walker, mut at: u64, mut tracks: Vec<Track>) -> Result<Vec<Track>, Error> {
+    let root = w.root();
+    let mut previous = None;
+    let mut budget = 1048576u32;
+    while at < root.end {
+        let start = at;
+        let item = w.next(root, at).map_err(error)?;
+        at = item.body.end;
+        if item.kind == boxes::MOOV || item.kind == MDAT { return Err(Error::Malformed); }
+        if item.kind != MOOF { continue; }
+        let data = w.next(root, at).map_err(error)?;
+        if data.kind != MDAT { return Err(Error::Unsupported); }
+        at = data.body.end;
+        let mut h = Fields { body: required(w, item.body, MFHD)?, pos: 0 };
+        if h.word(w)? != 0 { return Err(Error::Unsupported); }
+        let seq = h.word(w)?;
+        h.finish()?;
+        if let Some(last) = previous {
+            if seq <= last { return Err(Error::Malformed); }
+        }
+        previous = Some(seq);
+        let mut pos = item.body.start;
+        let mut seen = false;
+        while pos < item.body.end {
+            let child = w.next(item.body, pos).map_err(error)?;
+            pos = child.body.end;
+            if child.kind == TRAF {
+                traf(w, child.body, data.body, start, seq, &mut tracks, &mut budget)?;
+                seen = true;
+            }
+        }
+        if !seen { return Err(Error::Malformed); }
+    }
+    if previous.is_none() { return Err(Error::Malformed); }
+    Ok(tracks)
+}
+
+#[unconfined]
+#[never_panics]
+fn init(w: &mut Walker) -> Result<(Vec<Track>, u64), Error> {
+    let root = w.root();
+    let mut at = root.start;
+    while at < root.end {
+        let h = w.next(root, at).map_err(error)?;
+        at = h.body.end;
+        if h.kind == MOOF || h.kind == MDAT { return Err(Error::Malformed); }
+        if h.kind == boxes::MOOV {
+            return Ok((initialize(w, h.body)?, at));
+        }
+    }
+    Err(Error::Malformed)
+}
+
+/// Joined file. The initialization movie precedes all fragments.
+#[unconfined]
+#[never_panics]
+pub fn read(w: &mut Walker) -> Result<Vec<Track>, Error> {
+    let (tracks, start) = init(w)?;
+    media(w, start, tracks)
+}
+
+/// Separate files. The initialization segment must end at the end of moov.
+#[unconfined]
+#[never_panics]
+pub fn read_segments(initial: &mut Walker, segments: &mut Walker) -> Result<Vec<Track>, Error> {
+    let (tracks, end) = init(initial)?;
+    if end != initial.root().end { return Err(Error::Malformed); }
+    media(segments, 0, tracks)
+}

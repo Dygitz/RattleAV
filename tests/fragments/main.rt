@@ -1,0 +1,36 @@
+//! One row per packet. Offsets are relative to the file containing the mdat.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod fragments;
+
+use boxes::Walker;
+use std::fs::File;
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = std::env::args().skip(1);
+    let Some(file) = args.next() else { return 2; };
+    let mut init = Walker::new(File::open(file).unwrap()).unwrap();
+    let parsed = match args.next() {
+        None => fragments::read(&mut init),
+        Some(other) => {
+            let mut media = Walker::new(File::open(other).unwrap()).unwrap();
+            fragments::read_segments(&mut init, &mut media)
+        }
+    };
+    match parsed {
+        Err(e) => { eprintln!("{:?}", e); 1 }
+        Ok(tracks) => {
+            for t in tracks {
+                for p in t.packets {
+                    let sync = if p.sync { 1 } else { 0 };
+                    println!("{} {} {} {} {} {} {} {}", t.id, t.timescale, p.dts, p.pts,
+                             p.duration, sync, p.offset, p.size);
+                }
+            }
+            0
+        }
+    }
+}

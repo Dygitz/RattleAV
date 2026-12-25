@@ -101,6 +101,11 @@ For an input error, stdout stays empty and stderr receives one diagnostic.
 
 ## Media libraries
 
+The [fragmented MP4 reader](docs/fragments.md) returns packet byte ranges,
+timestamps and sync flags by track. Call `fragments::read` for a joined file or
+`fragments::read_segments` for separate initialization and media files.
+The MP4 commands still require ordinary, unfragmented files.
+
 The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
 packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.
 
