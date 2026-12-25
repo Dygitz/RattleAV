@@ -14,6 +14,9 @@ and no VUI. It writes one progressive picture with no dependencies on other
 pictures. This experiment does not enforce a level-specific bitrate or
 buffer model, time the pictures, or create a continuous video stream.
 
+For full AC and DC coding at a configurable QP, use the
+[quantized IDR encoder](residual.md) with the general picture decoder.
+
 ## Modes
 
 - `Mode::Pcm` encodes each macroblock as I_PCM. It aligns the bit writer

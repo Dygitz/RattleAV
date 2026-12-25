@@ -183,6 +183,14 @@ The [directional search oracle](../tests/encoder/directional.py) also
 checks mode costs and fallback counts. Tests check reconstruction and
 the exact or eight-unit limit against the reference and two decoders.
 
+The [quantized encoder](residual.md) verifies the forward transform's
+one-dimensional identities, rounding inequalities, sign and coefficient
+bounds. The [CAVLC writer](putvlc.md) checks runs, counts and encoded
+lengths. The [independent reader](../tests/putvlc/check.py) checks
+coefficient order and termination. [Direct matrix calculations](../tests/residual/check.py)
+check coded coefficients at each QP. Whole-picture agreement with RattleAV
+and FFmpeg is tested.
+
 ## Contract map
 
 Read each `ensures` in the linked source with its function signature.

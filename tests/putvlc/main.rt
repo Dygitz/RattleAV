@@ -1,0 +1,36 @@
+mod reader;
+mod boxes;
+mod avc;
+mod layout;
+mod intra;
+mod encoder;
+mod cavlc;
+mod putvlc;
+
+use std::io::{self, Write};
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(raw) = std::fs::read(path) else { return 3 };
+    if raw.len() != 67 || raw[2] > 7 { return 2; }
+    let mut levels = [0i32; 16];
+    for i in 0..16 {
+        let j = 3 + 4*i;
+        levels[i] = i32::from_be_bytes([raw[j], raw[j+1], raw[j+2], raw[j+3]]);
+    }
+    let mut b = encoder::Bits::new();
+    b.bits(127, raw[2] as u32);
+    let Ok(count) = putvlc::write(&mut b, &levels, raw[0], raw[1]) else { return 4 };
+    if b.rbsp.len() > 81 { return 5; }
+    let end = b.rbsp.len() * 8 + b.used as usize;
+    b.bit(true);
+    b.align();
+    let mut input = avc::Bits { bytes: &b.rbsp, pos: raw[2] as usize };
+    let Ok(block) = cavlc::read(&mut input, end, raw[0], raw[1]) else { return 5 };
+    if input.pos != end || block.count != count || block.levels != levels { return 5; }
+    let mut out = io::stdout();
+    if out.write_all(&[count]).is_err() || out.write_all(&(end as u16).to_be_bytes()).is_err()
+        || out.write_all(&b.rbsp).is_err() { return 3; }
+    0
+}

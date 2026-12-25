@@ -1,0 +1,26 @@
+mod reader;
+mod boxes;
+mod avc;
+mod layout;
+mod encoder;
+mod intra;
+mod putvlc;
+mod transform;
+mod residual;
+
+use std::io::{self, Write};
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = std::env::args().skip(1);
+    let Some(path) = args.next() else { return 2 };
+    let Ok(input) = std::fs::read(path) else { return 3 };
+    let w = args.next().unwrap().parse::<usize>().unwrap();
+    let h = args.next().unwrap().parse::<usize>().unwrap();
+    let qp = args.next().unwrap().parse::<u8>().unwrap();
+    let id = args.next().unwrap().parse::<u8>().unwrap();
+    let Ok((encoded, recon)) = residual::idr(&input, w, h, qp, id) else { return 4 };
+    let mut out = io::stdout();
+    if out.write_all(&recon).is_err() || out.write_all(&encoded).is_err() { return 3; }
+    0
+}

@@ -1,0 +1,236 @@
+//! Write a CAVLC residual_block in scan order, before emulation prevention.
+use crate::{avc::Error, encoder::Bits};
+
+// Tables 9-5 and 9-7 to 9-10, indexed by the symbol to emit. Each entry
+// is 16 * bit length + code. Zero marks an unavailable combination.
+// Token symbols are 4 * TotalCoeff + TrailingOnes.
+const CHROMA_DC: [u16; 20] = [
+    0x021, 0x000, 0x000, 0x000, 0x067, 0x011, 0x000, 0x000,
+    0x064, 0x066, 0x031, 0x000, 0x063, 0x073, 0x072, 0x065,
+    0x062, 0x083, 0x082, 0x070,
+];
+const TOKEN_0: [u16; 68] = [
+    0x011, 0x000, 0x000, 0x000, 0x065, 0x021, 0x000, 0x000,
+    0x087, 0x064, 0x031, 0x000, 0x097, 0x086, 0x075, 0x053,
+    0x0a7, 0x096, 0x085, 0x063, 0x0b7, 0x0a6, 0x095, 0x074,
+    0x0df, 0x0b6, 0x0a5, 0x084, 0x0db, 0x0de, 0x0b5, 0x094,
+    0x0d8, 0x0da, 0x0dd, 0x0a4, 0x0ef, 0x0ee, 0x0d9, 0x0b4,
+    0x0eb, 0x0ea, 0x0ed, 0x0dc, 0x0ff, 0x0fe, 0x0e9, 0x0ec,
+    0x0fb, 0x0fa, 0x0fd, 0x0e8, 0x10f, 0x0f1, 0x0f9, 0x0fc,
+    0x10b, 0x10e, 0x10d, 0x0f8, 0x107, 0x10a, 0x109, 0x10c,
+    0x104, 0x106, 0x105, 0x108,
+];
+const TOKEN_2: [u16; 68] = [
+    0x023, 0x000, 0x000, 0x000, 0x06b, 0x022, 0x000, 0x000,
+    0x067, 0x057, 0x033, 0x000, 0x077, 0x06a, 0x069, 0x045,
+    0x087, 0x066, 0x065, 0x044, 0x084, 0x076, 0x075, 0x056,
+    0x097, 0x086, 0x085, 0x068, 0x0bf, 0x096, 0x095, 0x064,
+    0x0bb, 0x0be, 0x0bd, 0x074, 0x0cf, 0x0ba, 0x0b9, 0x094,
+    0x0cb, 0x0ce, 0x0cd, 0x0bc, 0x0c8, 0x0ca, 0x0c9, 0x0b8,
+    0x0df, 0x0de, 0x0dd, 0x0cc, 0x0db, 0x0da, 0x0d9, 0x0dc,
+    0x0d7, 0x0eb, 0x0d6, 0x0d8, 0x0e9, 0x0e8, 0x0ea, 0x0d1,
+    0x0e7, 0x0e6, 0x0e5, 0x0e4,
+];
+const TOKEN_4: [u16; 68] = [
+    0x04f, 0x000, 0x000, 0x000, 0x06f, 0x04e, 0x000, 0x000,
+    0x06b, 0x05f, 0x04d, 0x000, 0x068, 0x05c, 0x05e, 0x04c,
+    0x07f, 0x05a, 0x05b, 0x04b, 0x07b, 0x058, 0x059, 0x04a,
+    0x079, 0x06e, 0x06d, 0x049, 0x078, 0x06a, 0x069, 0x048,
+    0x08f, 0x07e, 0x07d, 0x05d, 0x08b, 0x08e, 0x07a, 0x06c,
+    0x09f, 0x08a, 0x08d, 0x07c, 0x09b, 0x09e, 0x089, 0x08c,
+    0x098, 0x09a, 0x09d, 0x088, 0x0ad, 0x097, 0x099, 0x09c,
+    0x0a9, 0x0ac, 0x0ab, 0x0aa, 0x0a5, 0x0a8, 0x0a7, 0x0a6,
+    0x0a1, 0x0a4, 0x0a3, 0x0a2,
+];
+
+#[never_panics]
+fn symbol(b: &mut Bits, word: u16) -> Result<(), Error> {
+    let n = word >> 4;
+    let code = word & 15;
+    if n == 0 || n > 16 || (code as u32) >= 1u32 << n { return Err(Error::Malformed); }
+    b.bits(code, n as u32);
+    Ok(())
+}
+
+#[never_panics]
+fn token(b: &mut Bits, count: u8, ones: u8, max_coeff: u8, nc: u8) -> Result<(), Error> {
+    if count > 16 || ones > 3 || ones > count { return Err(Error::Malformed); }
+    let index = (count * 4 + ones) as usize;
+    if max_coeff == 4 {
+        if index > 19 { return Err(Error::Malformed); }
+        symbol(b, CHROMA_DC[index])
+    } else if nc < 2 {
+        symbol(b, TOKEN_0[index])
+    } else if nc < 4 {
+        symbol(b, TOKEN_2[index])
+    } else if nc < 8 {
+        symbol(b, TOKEN_4[index])
+    } else {
+        b.bits(if index == 0 { 3 } else { (index - 4) as u16 }, 6);
+        Ok(())
+    }
+}
+
+#[never_panics]
+fn lookup(b: &mut Bits, table: &[u8], at: u8) -> Result<(), Error> {
+    let entry = *table.get(at as usize).ok_or(Error::Malformed)?;
+    symbol(b, entry as u16)
+}
+
+#[never_panics]
+fn total_zeros(b: &mut Bits, count: u8, max_coeff: u8, zeros: u8) -> Result<(), Error> {
+    if max_coeff == 4 {
+        return match count {
+            1 => lookup(b, &[0x11, 0x21, 0x31, 0x30], zeros),
+            2 => lookup(b, &[0x11, 0x21, 0x20], zeros),
+            3 => lookup(b, &[0x11, 0x10], zeros),
+            _ => Err(Error::Malformed),
+        };
+    }
+    match count {
+        1 => lookup(b, &[0x11, 0x33, 0x32, 0x43, 0x42, 0x53, 0x52, 0x63, 0x62, 0x73, 0x72, 0x83, 0x82, 0x93, 0x92, 0x91], zeros),
+        2 => lookup(b, &[0x37, 0x36, 0x35, 0x34, 0x33, 0x45, 0x44, 0x43, 0x42, 0x53, 0x52, 0x63, 0x62, 0x61, 0x60], zeros),
+        3 => lookup(b, &[0x45, 0x37, 0x36, 0x35, 0x44, 0x43, 0x34, 0x33, 0x42, 0x53, 0x52, 0x61, 0x51, 0x60], zeros),
+        4 => lookup(b, &[0x53, 0x37, 0x45, 0x44, 0x36, 0x35, 0x34, 0x43, 0x33, 0x42, 0x52, 0x51, 0x50], zeros),
+        5 => lookup(b, &[0x45, 0x44, 0x43, 0x37, 0x36, 0x35, 0x34, 0x33, 0x42, 0x51, 0x41, 0x50], zeros),
+        6 => lookup(b, &[0x61, 0x51, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x41, 0x31, 0x60], zeros),
+        7 => lookup(b, &[0x61, 0x51, 0x35, 0x34, 0x33, 0x23, 0x32, 0x41, 0x31, 0x60], zeros),
+        8 => lookup(b, &[0x61, 0x41, 0x51, 0x33, 0x23, 0x22, 0x32, 0x31, 0x60], zeros),
+        9 => lookup(b, &[0x61, 0x60, 0x41, 0x23, 0x22, 0x31, 0x21, 0x51], zeros),
+        10 => lookup(b, &[0x51, 0x50, 0x31, 0x23, 0x22, 0x21, 0x41], zeros),
+        11 => lookup(b, &[0x40, 0x41, 0x31, 0x32, 0x11, 0x33], zeros),
+        12 => lookup(b, &[0x40, 0x41, 0x21, 0x11, 0x31], zeros),
+        13 => lookup(b, &[0x30, 0x31, 0x11, 0x21], zeros),
+        14 => lookup(b, &[0x20, 0x21, 0x11], zeros),
+        15 => lookup(b, &[0x10, 0x11], zeros),
+        _ => Err(Error::Malformed),
+    }
+}
+
+#[never_panics]
+fn run_before(b: &mut Bits, zeros: u8, run: u8) -> Result<(), Error> {
+    match zeros {
+        1 => lookup(b, &[0x11, 0x10], run),
+        2 => lookup(b, &[0x11, 0x21, 0x20], run),
+        3 => lookup(b, &[0x23, 0x22, 0x21, 0x20], run),
+        4 => lookup(b, &[0x23, 0x22, 0x21, 0x31, 0x30], run),
+        5 => lookup(b, &[0x23, 0x22, 0x33, 0x32, 0x31, 0x30], run),
+        6 => lookup(b, &[0x23, 0x30, 0x31, 0x33, 0x32, 0x35, 0x34], run),
+        _ => lookup(b, &[0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31, 0x41, 0x51, 0x61, 0x71, 0x81, 0x91, 0xa1, 0xb1], run),
+    }
+}
+
+// One signed level after the trailing signs. Undo the decoder's first
+// level adjustment before choosing a normal code or a Baseline escape.
+#[never_panics]
+fn level(b: &mut Bits, value: i32, suffix: u8, first: bool) -> Result<u8, Error>
+    ensures { (s : _) → result ≡ Ok s → (0 < s) × (s ≤ 6) }
+{
+    if value == 0 || value < -2528 || value > 2528 || suffix > 6 {
+        return Err(Error::Unsupported);
+    }
+    let mag = if value < 0 { (-value) as u32 } else { value as u32 };
+    let mut code = 2 * (mag - 1) + (value < 0) as u32;
+    if first {
+        if code < 2 { return Err(Error::Malformed); }
+        code -= 2;
+    }
+    if suffix == 0 && code >= 14 && code < 30 {
+        b.bits(1, 15);
+        b.bits((code - 14) as u16, 4);
+    } else if code < (15u32 << suffix) {
+        let prefix = code >> suffix;
+        if prefix >= 15 { return Err(Error::Malformed); }
+        b.bits(1, prefix + 1);
+        b.bits(code as u16, suffix as u32);
+    } else {
+        let base = if suffix == 0 { 30 } else { 15u32 << suffix };
+        if code < base || code - base > 4095 { return Err(Error::Unsupported); }
+        b.bits(1, 16);
+        b.bits((code - base) as u16, 12);
+    }
+    let s = if suffix == 0 { 1 } else { suffix };
+    Ok(if s < 6 && mag > (3u32 << (s-1)) { s+1 } else { s })
+}
+
+// In reverse scan order the gap preceding the current level excludes
+// both endpoints. After emitting the gap, only the earlier zeros remain.
+#[total]
+fn gap(high: u8, low: u8, zeros: u8) -> Result<u8, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (high ≡ low + n + 1) × (n ≤ zeros) × (n ≤ 14)
+    }
+{
+    if high > 15 || low >= high { return Err(Error::Malformed); }
+    let n = high - low - 1;
+    if n > zeros { return Err(Error::Malformed); }
+    Ok(n)
+}
+
+#[never_panics]
+fn block(b: &mut Bits, levels: &[i32; 16], max_coeff: u8, nc: u8) -> Result<u8, Error>
+    ensures { (n : _) → result ≡ Ok n → (n ≤ max_coeff) × (n ≤ 16) }
+{
+    if !matches!(max_coeff, 4 | 15 | 16) || nc > 16 || (max_coeff == 4 && nc != 0) {
+        return Err(Error::Unsupported);
+    }
+    let base = if max_coeff == 15 { 1 } else { 0 };
+    let mut positions = [0u8; 16];
+    let mut count = 0u8;
+    let mut ones = 0u8;
+    for k in 0..16 {
+        let i = 15 - k;
+        let v = levels[i];
+        if v == 0 { continue; }
+        if i < base || i - base >= max_coeff as usize || count >= 16 {
+            return Err(Error::Malformed);
+        }
+        positions[count as usize] = i as u8;
+        if count == ones && ones < 3 && (v == 1 || v == -1) { ones += 1; }
+        count += 1;
+    }
+    if count > max_coeff || count > 16 || ones > 3 { return Err(Error::Malformed); }
+    token(b, count, ones, max_coeff, nc)?;
+    if count == 0 { return Ok(0); }
+    let mut suffix = if count > 10 && ones < 3 { 1 } else { 0 };
+    for i in 0..count {
+        let pos = positions[i as usize] as usize;
+        if pos >= 16 { return Err(Error::Malformed); }
+        let v = levels[pos];
+        if i < ones { b.bit(v < 0); }
+        else { suffix = level(b, v, suffix, i == ones && ones < 3)?; }
+    }
+    let span = positions[0] as usize + 1;
+    if span < base + count as usize || span > base + max_coeff as usize {
+        return Err(Error::Malformed);
+    }
+    let mut zeros = (span - base - count as usize) as u8;
+    if count < max_coeff { total_zeros(b, count, max_coeff, zeros)?; }
+    for i in 1..count as usize {
+        if zeros == 0 { break; }
+        let run = gap(positions[i-1], positions[i], zeros)?;
+        run_before(b, zeros, run)?;
+        zeros -= run;
+    }
+    Ok(count)
+}
+
+/// Append one scan-ordered block, returning TotalCoeff for neighbor contexts.
+/// A failed write can leave a partial block. Discard the enclosing slice.
+#[never_panics]
+pub fn write(b: &mut Bits, levels: &[i32; 16], max_coeff: u8, nc: u8) -> Result<u8, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (n ≤ max_coeff) × (n ≤ 16) × (b.new.used < 8)
+        × (8 * length b.old.rbsp + b.old.used < 8 * length b.new.rbsp + b.new.used)
+        × (8 * length b.new.rbsp + b.new.used ≤ 8 * length b.old.rbsp + b.old.used + 638)
+    }
+{
+    if b.used >= 8 { return Err(Error::Malformed); }
+    let first = b.rbsp.len() as u128 * 8 + b.used as u128;
+    let n = block(b, levels, max_coeff, nc)?;
+    let end = b.rbsp.len() as u128 * 8 + b.used as u128;
+    if b.used >= 8 || end <= first || end > first + 638 { return Err(Error::Malformed); }
+    Ok(n)
+}

@@ -1,0 +1,289 @@
+//! Quantized progressive Intra16x16 with CAVLC. All edge reads use reconstruction.
+use crate::{avc::Error, encoder::{self, Bits}, intra, putvlc, transform};
+
+#[total]
+fn range(_: transform::Error) -> Error { Error::Unsupported }
+
+// Ordinary AVC integer transform, or the 4-point Hadamard for Intra16 DC.
+#[total]
+fn line(a: i16, b: i16, c: i16, d: i16, dc: bool) -> (i32, i32, i32, i32)
+    ensures {
+        (result.0 ≡ a +ℤ b +ℤ c +ℤ d)
+        × (result.2 ≡ a -ℤ b -ℤ c +ℤ d)
+        × (dc ≡ true →
+            (result.1 ≡ a +ℤ b -ℤ c -ℤ d)
+            × (result.3 ≡ a -ℤ b +ℤ c -ℤ d))
+        × (dc ≡ false →
+            (result.1 ≡ a +ℤ a +ℤ b -ℤ c -ℤ d -ℤ d)
+            × (result.3 ≡ a -ℤ b -ℤ b +ℤ c +ℤ c -ℤ d))
+    }
+{
+    let s = a as i32 + d as i32;
+    let t = b as i32 + c as i32;
+    let u = a as i32 - d as i32;
+    let v = b as i32 - c as i32;
+    if dc { return (s+t, u+v, s-t, u-v); }
+    (s+t, 2*u+v, s-t, u-2*v)
+}
+
+#[never_panics]
+fn forward(input: &[i16; 16], dc: bool) -> Result<[i32; 16], Error> {
+    let mut tmp = [0i16; 16];
+    for j in 0..4 {
+        let p = 4*j;
+        let (a, b, c, d) = line(input[p], input[p+1], input[p+2], input[p+3], dc);
+        let row = [a, b, c, d];
+        for i in 0..4 {
+            if row[i] < -16320 || row[i] > 16320 { return Err(Error::Malformed); }
+            tmp[p+i] = row[i] as i16;
+        }
+    }
+    let mut out = [0i32; 16];
+    for i in 0..4 {
+        let (a, b, c, d) = line(tmp[i], tmp[4+i], tmp[8+i], tmp[12+i], dc);
+        let col = [a, b, c, d];
+        for j in 0..4 { out[4*j+i] = col[j]; }
+    }
+    Ok(out)
+}
+
+#[total]
+fn nearest(a: u64, d: u32) -> u64
+    requires { (0 < d) × (a < 2 ^ 60) }
+    ensures {
+        (result ≡ (2 * a + d) / (2 * d)) × (2 * result * d ≤ 2 * a + d)
+              × (2 * a < 2 * result * d + d)
+    }
+{
+    (2*a + d as u64) / (2*d as u64)
+}
+
+// Nearest integer with exact ties away from zero. Keep the absolute
+// magnitude in the range supported by the shared CAVLC escape path.
+#[total]
+fn quant(v: i32, mul: u8, divisor: u32) -> Result<i32, Error>
+    ensures {
+        (q : _) → result ≡ Ok q →
+        (0 < divisor) × (pos 0 -ℤ pos 2048 ≤ℤ q) × (q ≤ℤ pos 2048)
+        × (pos 0 ≤ℤ v → pos 0 ≤ℤ q) × (v ≤ℤ pos 0 → q ≤ℤ pos 0)
+    }
+{
+    if divisor == 0 { return Err(Error::Malformed); }
+    let signed = v as i64 * mul as i64;
+    let magnitude = if signed < 0 { -signed } else { signed };
+    let n = nearest(magnitude as u64, divisor);
+    if n > 2048 { return Err(Error::Unsupported); }
+    Ok(if signed < 0 { -(n as i32) } else { n as i32 })
+}
+
+#[never_panics]
+fn ac(block: &[i32; 16], qp: u8) -> Result<[i32; 16], Error> {
+    let mut out = [0i32; 16];
+    for i in 1..16 {
+        let p = transform::scan(i).map_err(range)?;
+        let scale = transform::factor(qp, p).map_err(range)? as u32;
+        let norm = (4 + p % 2) * (4 + (p/4) % 2);
+        out[i] = quant(block[p], 64, scale * norm as u32)?;
+    }
+    Ok(out)
+}
+
+#[never_panics]
+fn dc(input: &[i16; 16], qp: u8, luma: bool) -> Result<[i32; 16], Error> {
+    let scale = transform::factor(qp, 0).map_err(range)? as u32;
+    let mut out = [0i32; 16];
+    if luma {
+        let transformed = forward(input, true)?;
+        for i in 0..16 {
+            out[i] = quant(transformed[transform::scan(i).map_err(range)?], 1, scale)?;
+        }
+    } else {
+        let a = input[0] as i32;
+        let b = input[1] as i32;
+        let c = input[2] as i32;
+        let d = input[3] as i32;
+        out[0] = quant(a+b+c+d, 2, scale)?;
+        out[1] = quant(a-b+c-d, 2, scale)?;
+        out[2] = quant(a+b-c-d, 2, scale)?;
+        out[3] = quant(a-b-c+d, 2, scale)?;
+    }
+    Ok(out)
+}
+
+#[derive(Drop)]
+struct Plane {
+    dc: [i32; 16],
+    ac: [[i32; 16]; 16],
+    any_ac: bool,
+    any_dc: bool,
+}
+
+// Ties favor DC, then vertical. Both alternatives use reconstructed neighbors.
+#[never_panics]
+fn choose(y: &[u8], stride: usize, x: usize, z: usize) -> Result<u8, Error>
+    ensures { (m : _) → result ≡ Ok m → (m ≤ 2) × (m ≡ 0 → 0 < z) × (m ≡ 1 → 0 < x) }
+{
+    if x > 112 || z > 112 || stride > 128 { return Err(Error::Malformed); }
+    let mut best = u32::MAX;
+    let mut mode = 2u8;
+    for m in [2u8, 0, 1] {
+        if (m == 0 && z == 0) || (m == 1 && x == 0) { continue; }
+        let mut sad = 0u32;
+        for j in 0..16 {
+            for i in 0..16 {
+                let pred = intra::predictor(y, stride, x, z, i, j, true, m)?;
+                let v = *y.get((z+j)*stride + x+i).ok_or(Error::Malformed)?;
+                sad = sad.checked_add(v.abs_diff(pred) as u32).ok_or(Error::Malformed)?;
+            }
+        }
+        if sad < best { best = sad; mode = m; }
+    }
+    if mode > 2 || (mode == 0 && z == 0) || (mode == 1 && x == 0) { return Err(Error::Malformed); }
+    Ok(mode)
+}
+
+// Raster order inside this function. Separate DC before quantizing the 15 AC
+// positions. Keep all predictions until after the plane's DC transform.
+#[never_panics]
+fn plane(data: &mut [u8], stride: usize, x: usize, z: usize, luma: bool, mode: u8, qp: u8)
+    -> Result<Plane, Error>
+{
+    if x > 112 || z > 112 || stride > 128 { return Err(Error::Malformed); }
+    let blocks = if luma { 4usize } else { 2 };
+    let mut pred = [[0u8; 16]; 16];
+    let mut sums = [0i16; 16];
+    let mut levels = [[0i32; 16]; 16];
+    let mut any_ac = false;
+    for p in 0..blocks*blocks {
+        let mut samples = [0i16; 16];
+        for k in 0..16 {
+            let i = 4*(p % blocks) + k%4;
+            let j = 4*(p / blocks) + k/4;
+            let v = *data.get((z+j)*stride + x+i).ok_or(Error::Malformed)?;
+            let value = intra::predictor(data, stride, x, z, i, j, luma, mode)?;
+            pred[p][k] = value;
+            samples[k] = v as i16 - value as i16;
+        }
+        let transformed = forward(&samples, false)?;
+        if transformed[0] < -4080 || transformed[0] > 4080 { return Err(Error::Malformed); }
+        sums[p] = transformed[0] as i16;
+        levels[p] = ac(&transformed, qp)?;
+        for k in 1..16 {
+            if levels[p][k] != 0 { any_ac = true; }
+        }
+    }
+    let dc = dc(&sums, qp, luma)?;
+    let mut any_dc = false;
+    for &n in &dc {
+        if n != 0 { any_dc = true; }
+    }
+    // This is also the feedback path for the next macroblock's edges.
+    let mut decoded = [0i16; 16];
+    if luma {
+        decoded = transform::luma_dc(&dc, qp).map_err(range)?;
+    } else {
+        let small = transform::chroma_dc(&dc, qp).map_err(range)?;
+        decoded[..4].copy_from_slice(&small);
+    }
+    for p in 0..blocks*blocks {
+        let delta = transform::residual(&levels[p], qp, Some(decoded[p])).map_err(range)?;
+        let pixels = transform::reconstruct(&pred[p], &delta);
+        for k in 0..16 {
+            let i = 4*(p % blocks) + k%4;
+            let j = 4*(p / blocks) + k/4;
+            *data.get_mut((z+j)*stride + x+i).ok_or(Error::Malformed)? = pixels[k];
+        }
+    }
+    Ok(Plane { dc, ac: levels, any_ac, any_dc })
+}
+
+// One count per 4x4 position. Uncoded AC has count zero. Store only AC
+// counts, since a luma DC token uses the top-left AC block's nC.
+#[never_panics]
+fn context(counts: &[u8], stride: usize, at: usize) -> Result<u8, Error> {
+    if stride == 0 || at >= counts.len() { return Err(Error::Malformed); }
+    let left = at % stride != 0;
+    let top = at >= stride;
+    let a = if left && at > 0 { counts[at-1] } else { 0 };
+    let b = if top { counts[at-stride] } else { 0 };
+    Ok(if left && top { ((a as u16 + b as u16 + 1)/2) as u8 } else { a | b })
+}
+
+#[never_panics]
+fn emit_ac(b: &mut Bits, plane: &Plane, counts: &mut [u8], stride: usize, origin: usize,
+           luma: bool) -> Result<(), Error> {
+    if stride > 32 || origin > 1024 { return Err(Error::Malformed); }
+    let order = [0usize, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+    let blocks = if luma { 4usize } else { 2 };
+    for k in 0..blocks*blocks {
+        let p = if luma { order[k] } else { k };
+        if p >= 16 { return Err(Error::Malformed); }
+        let at = origin + (p/blocks)*stride + p%blocks;
+        let nc = context(counts, stride, at)?;
+        let total = putvlc::write(b, &plane.ac[p], 15, nc)?;
+        *counts.get_mut(at).ok_or(Error::Malformed)? = total;
+    }
+    Ok(())
+}
+
+/// Encode one reference IDR. The second result is the exact decoder-side
+/// reconstruction for use as a reference in a following P picture.
+#[never_panics]
+pub fn idr(input: &[u8], width: usize, height: usize, qp: u8, idr_id: u8)
+    -> Result<(Vec<u8>, Vec<u8>), Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (0 < width) × (width ≤ 128) × (0 < height) × (height ≤ 128)
+        × (width % 16 ≡ 0) × (height % 16 ≡ 0) × (12 ≤ qp) × (qp ≤ 48)
+        × (length input.now ≡ width * height + width * height / 2)
+        × (length v.1 ≡ length input.now) × (length v.0 ≤ 65536)
+    }
+{
+    if width == 0 || height == 0 || width > 128 || height > 128
+        || width % 16 != 0 || height % 16 != 0 || qp < 12 || qp > 48 {
+        return Err(Error::Unsupported);
+    }
+    let n = width * height;
+    if input.len() != n + n/2 { return Err(Error::Malformed); }
+    let cols = width/16;
+    let rows = height/16;
+    let qc = transform::chroma_qp(qp, 0).map_err(range)?;
+    let mut out = Vec::new();
+    encoder::headers_qp(&mut out, cols as u8, rows as u8, qp);
+    let mut b = Bits::new();
+    b.ue(0); b.ue(7); b.ue(0); b.bits(0, 4);
+    b.ue(idr_id); b.bits(0, 2); b.ue(0); b.ue(1);
+    let mut recon = input.to_vec();
+    let (y, chroma) = recon.split_at_mut(n);
+    let (cb, cr) = chroma.split_at_mut(n/4);
+    let mut yn = [0u8; 1024];
+    let mut bn = [0u8; 256];
+    let mut rn = [0u8; 256];
+    for row in 0..rows {
+        for col in 0..cols {
+            let (x, z) = (16*col, 16*row);
+            let mode = choose(y, width, x, z)?;
+            let a = plane(y, width, x, z, true, mode, qp)?;
+            let u = plane(cb, width/2, x/2, z/2, false, 0, qc)?;
+            let v = plane(cr, width/2, x/2, z/2, false, 0, qc)?;
+            let code = if u.any_ac || v.any_ac { 2 } else if u.any_dc || v.any_dc { 1 } else { 0 };
+            b.ue(1 + mode + 4*code + if a.any_ac { 12 } else { 0 });
+            b.ue(0); b.ue(0); // chroma DC prediction, unchanged QP
+            let y0 = 4*row*(width/4) + 4*col;
+            let c0 = 2*row*(width/8) + 2*col;
+            putvlc::write(&mut b, &a.dc, 16, context(&yn, width/4, y0)?)?;
+            if a.any_ac { emit_ac(&mut b, &a, &mut yn, width/4, y0, true)?; }
+            if code != 0 {
+                putvlc::write(&mut b, &u.dc, 4, 0)?;
+                putvlc::write(&mut b, &v.dc, 4, 0)?;
+                if code == 2 {
+                    emit_ac(&mut b, &u, &mut bn, width/8, c0, false)?;
+                    emit_ac(&mut b, &v, &mut rn, width/8, c0, false)?;
+                }
+            }
+        }
+    }
+    b.nal(&mut out, 0x65);
+    if out.len() > intra::LIMIT { return Err(Error::Unsupported); }
+    Ok((out, recon))
+}

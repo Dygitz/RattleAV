@@ -31,7 +31,7 @@ pub fn chroma_qp(qp: u8, offset: i8) -> Result<u8, Error>
 // The two parities choose one of three inverse scaling factors per QP residue.
 // A flat scaling list cancels the standard's division by 16.
 #[total]
-fn factor(qp: u8, at: usize) -> Result<u16, Error>
+pub(crate) fn factor(qp: u8, at: usize) -> Result<u16, Error>
     ensures { (v : _) → result ≡ Ok v → (qp ≤ 51) × (at < 16) × (10 ≤ v) × (v ≤ 7424) }
 {
     if qp > 51 || at >= 16 { return Err(Error::Parameter); }
@@ -44,7 +44,7 @@ fn factor(qp: u8, at: usize) -> Result<u16, Error>
 }
 
 #[total]
-fn scan(index: usize) -> Result<usize, Error>
+pub(crate) fn scan(index: usize) -> Result<usize, Error>
     ensures { (p : _) → result ≡ Ok p → (index < 16) × (p < 16) }
 {
     if index >= 16 { return Err(Error::Parameter); }
