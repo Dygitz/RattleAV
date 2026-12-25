@@ -1,0 +1,76 @@
+//! Selected-stream raw video. Only publish the name after the final frame.
+use crate::{access, avc, movie, picture, sample, writer, Error};
+use crate::boxes::Walker;
+use std::fs::File;
+use std::io::{self, Write};
+
+#[total]
+fn syntax(err: avc::Error) -> Error {
+    match err {
+        avc::Error::Io => Error::Io("cannot read AVC input"),
+        avc::Error::Unsupported => Error::Unsupported("expected supported Baseline AVC syntax"),
+        avc::Error::Malformed => Error::Video,
+    }
+}
+
+#[total]
+fn access_error(err: access::Error) -> Error {
+    use access::Error as A;
+    match err {
+        A::Syntax(e) => syntax(e),
+        A::Description(sample::Error::Io) | A::Io => Error::Io("cannot read AVC input"),
+        A::Description(sample::Error::Unsupported) | A::Unsupported =>
+            Error::Unsupported("expected an ordinary avc1 video track"),
+        A::Limit => Error::Unsupported("AVC sample exceeds 4 MiB"),
+        A::Packets(e) => Error::Writer(writer::packet_error(e)),
+        _ => Error::Video,
+    }
+}
+
+#[total]
+fn advance(offset: u64, bytes: usize, width: u32, height: u32) -> Result<u64, Error>
+    ensures {
+        (end : _) → result ≡ Ok end →
+        (0 < bytes) × (bytes * 2 ≡ 3 * width * height)
+        × (end ≡ offset + bytes) × (end < 2 ^ 63)
+    }
+{
+    if width == 0 || width > 1920 || height == 0 || height > 1088 ||
+       width % 2 != 0 || height % 2 != 0 { return Err(Error::Video); }
+    let pixels = width as u64 * height as u64;
+    if bytes == 0 || bytes > 3133440 || bytes as u64 * 2 != 3 * pixels {
+        return Err(Error::Video);
+    }
+    if offset > i64::MAX as u64 - bytes as u64 { return Err(Error::Unsupported("video too long")); }
+    Ok(offset + bytes as u64)
+}
+
+#[unconfined]
+#[never_panics]
+pub(crate) fn write(w: &mut Walker, index: u32, staged: &mut File) -> Result<(), Error> {
+    let movie = movie::read(w).map_err(|e| Error::Writer(writer::header_error(e)))?;
+    let track = movie.tracks.get(index as usize).ok_or(Error::Usage("stream index out of range"))?;
+    if track.handler != movie::VIDE { return Err(Error::Unsupported("select a video track")); }
+    let mut stream = access::read(w, movie.timescale, track).map_err(access_error)?;
+    let mut decoder = picture::Decoder::new();
+    let mut report = io::stdout();
+    let mut n = 0u64;
+    let mut offset = 0;
+    while let Some(unit) = stream.next(w).map_err(access_error)? {
+        let data = decoder.next(&unit).map_err(syntax)?;
+        let c = unit.config;
+        let p = &unit.packet;
+        let end = advance(offset, data.len(), c.width, c.height)?;
+        staged.write_all(&data).map_err(|_| Error::Io("cannot write video output"))?;
+        let line = format!(
+            "{{\"frame\":{},\"stream\":{},\"track_id\":{},\"width\":{},\"height\":{},\"offset\":{},\"bytes\":{},\"timescale\":{},\"dts\":{},\"pts\":{},\"duration\":{},\"keyframe\":{}}}\n",
+            n, index, c.track, c.width, c.height, offset, data.len(), c.timescale,
+            p.dts, p.pts, p.duration, p.sync);
+        report.write_all(line.as_bytes()).map_err(|_| Error::Io("cannot write timing report"))?;
+        offset = end;
+        n = n.checked_add(1).ok_or(Error::Video)?;
+    }
+    if n == 0 { return Err(Error::Video); }
+    report.flush().map_err(|_| Error::Io("cannot flush timing report"))?;
+    Ok(())
+}

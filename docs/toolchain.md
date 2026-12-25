@@ -106,6 +106,12 @@ use the same executable to write WAV files and check rejection of unsupported
 or incomplete input. With fixtures enabled, FFmpeg supplies an independent
 decoder and additional encoded cases.
 
+The [raw video tests](../tests/test_decode.py) check stream selection, frame
+sizes, timestamps and safe failure on a late bad picture or output error.
+With fixtures enabled they also check multiple video streams, variable
+frame durations and per-plane hashes through 1080p against ffprobe and
+FFmpeg. See [decoding and measurements](decode.md) for a standalone run.
+
 The [intra encoder](encoder.md) runs its reference checks in the suite.
 The optional [performance measurements](encoder.md#measurements) also
 need a C compiler for the small process launcher.

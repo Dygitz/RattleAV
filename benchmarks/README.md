@@ -1,5 +1,8 @@
 # MP4 inspection benchmark
 
+For H.264 decoding, see [throughput and peak memory](../docs/decode.md#measurements)
+and the [raw trials](decode.csv).
+
 A fresh rattleprobe process reported two streams and movie metadata in a median **0.52–0.56 ms** across these four warm inputs. The installed ffprobe took **76.56–85.03 ms**. Its version command alone took 75.09 ms. These measurements are useful for scripts that launch one process per file. They tell us little about how fast the parsers would be inside a long-running program.
 
 ## Measurements

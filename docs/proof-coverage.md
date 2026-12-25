@@ -104,6 +104,13 @@ and proves rounded means. The decoder bounds each skip run to its slice. [Whole-
 compare all visible samples with FFmpeg. Complete decoding equivalence
 remains a test claim.
 
+For [raw video output](decode.md), the [advance contract](../copy/decode.rt)
+proves a positive frame length equal to three halves of the visible pixel
+count and exact addition to the previous byte offset within signed 64-bit
+file range. [CLI tests](../tests/test_decode.py) check the actual plane order,
+timestamps, frame hashes and failure paths. File writes, JSON formatting
+and Linux publication depend on the runtime and operating system.
+
 ## Single-picture Annex B experiment
 
 The [intra decoder](intra.md) checks cursor progress, dimensions, rounded

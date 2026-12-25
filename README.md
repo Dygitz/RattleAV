@@ -1,9 +1,9 @@
 # RattleAV
 
-**RattleAV** inspects local MP4 and WebM files, copies compressed tracks into new MP4s and decodes a subset of FLAC to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
+**RattleAV** inspects local MP4 and WebM files, copies compressed tracks into new MP4s and decodes supported H.264 video to YUV and FLAC audio to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
 
 - `rattleprobe` prints track metadata as JSON and seeks past media payloads. It reads MP4 movie headers at either end of a file and [VP9 and Opus tracks in WebM](docs/webm.md).
-- [`rattleav`](docs/copy.md) copies all or selected H.264 and AAC-LC tracks without re-encoding. It also [packages fragmented MP4 as local HLS](docs/hls.md) and [converts FLAC to PCM16 WAV](docs/flac.md). Each operation requires a new destination.
+- [`rattleav`](docs/copy.md) copies all or selected H.264 and AAC-LC tracks without re-encoding. It also [decodes Baseline H.264](docs/decode.md), [packages fragmented MP4 as local HLS](docs/hls.md) and [converts FLAC to PCM16 WAV](docs/flac.md). Each operation requires a new destination.
 
 [v0.1 preview notes](docs/preview.md) · [Probe compatibility](docs/rattleprobe-v0.1.md) · [Proof coverage](docs/proof-coverage.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md)
 
@@ -38,6 +38,21 @@ To check a default all-track copy independently, install ffprobe and run the com
 ```sh
 python3 -B fixtures/roundtrip.py input.mp4 output.mp4
 ```
+
+## Decode a video
+
+Select one video by its zero-based stream index. For example, if stream 0
+is a supported Baseline H.264 track, run the following with fresh filenames.
+
+```sh
+build/rattleprobe -show_streams input.mp4
+build/rattleav -i input.mp4 -map 0:0 -c rawvideo output.yuv >frames.jsonl
+```
+
+The file contains cropped 8-bit Y, Cb and Cr planes in decode order.
+Use the JSON lines for dimensions and exact frame times after a successful
+exit. The [decoder guide](docs/decode.md) includes a sample input, format
+limits and speed and memory measurements through 1080p.
 
 ## Trim a video
 
@@ -157,7 +172,7 @@ The [experimental intra encoder](docs/encoder.md) accepts one such picture
 with dimensions divisible by 16. It can store every sample exactly or
 try DC prediction with a maximum error of eight sample values.
 See the [size, quality and CPU measurements](docs/encoder.md#measurements)
-before choosing a mode. The video experiments are library APIs.
+before choosing a mode. The Annex B experiment and intra encoder are library APIs.
 
 The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
 packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.
