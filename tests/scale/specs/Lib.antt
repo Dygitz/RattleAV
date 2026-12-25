@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌/◌, ◌≡◌, List
+pub from native.List use get_or
+
+abbrev pub average : ℕ → ℕ → ℕ → ℕ → ℕ
+average a b c d = (a + b + c + d + 2) / 4
+
+abbrev pub pixel : List ℕ → List ℕ → ℕ → ℕ
+pixel a b i = average (get_or a (2 * i) 0) (get_or a (2 * i + 1) 0)
+                      (get_or b (2 * i) 0) (get_or b (2 * i + 1) 0)

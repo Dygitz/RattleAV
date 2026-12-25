@@ -1,0 +1,62 @@
+//! Test and benchmark driver for one padded Gray8 input plane.
+mod layout;
+mod scale;
+
+use std::io::{self, Write};
+use std::time::Instant;
+
+#[unconfined]
+fn timed(input: &[u8], plane: layout::Plane, out: &mut [u8], vector: bool) -> u128 {
+    let start = Instant::now();
+    let result = scale::down2(input, plane, out, vector);
+    let elapsed = start.elapsed();
+    assert!(result.is_ok());
+    elapsed.as_nanos()
+}
+
+fn invalid() {
+    let Ok(gray) = layout::packed(5, 2, 8, layout::Pixel::Gray8, 16) else { panic!() };
+    let Ok(rgb) = layout::packed(2, 2, 8, layout::Pixel::Rgb8, 16) else { panic!() };
+    for vector in [false, true] {
+        assert!(scale::down2(&[0; 15], gray, &mut [0; 3], vector).is_err());
+        assert!(scale::down2(&[0; 16], gray, &mut [0; 2], vector).is_err());
+        assert!(scale::down2(&[0; 16], rgb, &mut [0; 1], vector).is_err());
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = std::env::args();
+    let _ = args.next();
+    let Some(path) = args.next() else { invalid(); return 0 };
+    let Some(w) = args.next() else { return 2 };
+    let Some(h) = args.next() else { return 2 };
+    let Some(s) = args.next() else { return 2 };
+    let Some(n) = args.next() else { return 2 };
+    let Ok(width) = w.parse::<usize>() else { return 2 };
+    let Ok(height) = h.parse::<usize>() else { return 2 };
+    let Ok(stride) = s.parse::<usize>() else { return 2 };
+    let Ok(rounds) = n.parse::<usize>() else { return 2 };
+    if rounds == 0 || rounds > 1000 || args.next().is_some() { return 2; }
+    let Ok(input) = std::fs::read(path) else { return 3 };
+    let Ok(plane) = layout::packed(width, height, stride, layout::Pixel::Gray8, input.len())
+        else { return 4 };
+    let len = (width / 2 + width % 2) * (height / 2 + height % 2);
+    let mut reference = vec![0u8; len];
+    let mut fast = vec![255u8; len];
+    for i in 0..rounds {
+        let (a, b) = if i % 2 == 0 {
+            let a = timed(&input, plane, &mut reference, false);
+            let b = timed(&input, plane, &mut fast, true);
+            (a, b)
+        } else {
+            let b = timed(&input, plane, &mut fast, true);
+            let a = timed(&input, plane, &mut reference, false);
+            (a, b)
+        };
+        assert!(reference == fast);
+        eprintln!("{} {}", a, b);
+    }
+    if io::stdout().write_all(&fast).is_err() { return 3; }
+    0
+}

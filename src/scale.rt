@@ -1,0 +1,121 @@
+//! Half-size Gray8 with one rounding step per 2 × 2 tile.
+use core::simd::{ToBytes, u8x16, u8x32, u16x16};
+use crate::layout;
+
+#[derive(Debug, Drop)]
+pub enum Error { Format, Input, Output }
+
+#[inline(always)]
+#[total]
+fn average(a: u8, b: u8, c: u8, d: u8) -> u8
+    ensures { result ≡ specs.average a b c d }
+{
+    ((a as u16 + b as u16 + c as u16 + d as u16 + 2) / 4) as u8
+}
+
+#[inline(always)]
+#[never_panics]
+fn pair(input: u8x32) -> u16x16
+    ensures {
+        (i : ℕ) → i < 16 →
+        specs.get_or result i 0 ≡ specs.get_or input (2 * i) 0 + specs.get_or input (2 * i + 1) 0
+    }
+{
+    // One 16-bit lane per adjacent pair of source pixels.
+    let words = u16x16::from_le_bytes(input);
+    (words & u16x16::splat(255)) + (words >> u16x16::splat(8))
+}
+
+#[inline(always)]
+#[never_panics]
+fn block(a: u8x32, b: u8x32) -> u8x16
+    ensures { (i : ℕ) → i < 16 → specs.get_or result i 0 ≡ specs.pixel a b i }
+{
+    // Maximum biased sum is 4 * 255 + 2. Round once, after adding both rows.
+    ((pair(a) + pair(b) + u16x16::splat(2)) >> u16x16::splat(2)).cast::<u8>()
+}
+
+/// One scalar output, including the tail when fewer than 32 input bytes remain.
+#[inline(always)]
+#[total]
+fn single(a: &[u8], b: &[u8], i: usize) -> u8
+    requires { (2 * i + 2 ≤ length a.now) × (2 * i + 2 ≤ length b.now) }
+    ensures { result ≡ specs.pixel a.now b.now i }
+{
+    let x = i * 2;
+    average(a[x], a[x + 1], b[x], b[x + 1])
+}
+
+/// Fill a final one-column tile by repeating its left column.
+#[inline(always)]
+#[total]
+fn edge(a: u8, b: u8) -> u8
+    ensures { result ≡ (a + b + 1) / 2 }
+{
+    average(a, a, b, b)
+}
+
+#[inline(always)]
+#[never_panics]
+fn run_block(a: &[u8], b: &[u8], out: &mut [u8])
+    requires { (32 ≤ length a.now) × (32 ≤ length b.now) × (16 ≤ length out.old) }
+    ensures { (i : ℕ) → i < 16 → specs.get_or out.new i 0 ≡ specs.pixel a.now b.now i }
+{
+    block(u8x32::from_slice(a), u8x32::from_slice(b)).copy_to_slice(out);
+}
+
+#[never_panics]
+fn row(a: &[u8], b: &[u8], out: &mut [u8], vector: bool)
+    requires { (length a.now ≡ length b.now) × (length out.old ≡ (length a.now + 1) / 2) }
+{
+    // Only active bytes are visible here. A partial block takes the scalar path.
+    let pairs = a.len() / 2;
+    let mut i = 0;
+    if vector {
+        while i <= pairs && pairs - i >= 16 {
+            let x = 2 * i;
+            run_block(&a[x..], &b[x..], &mut out[i..]);
+            i += 16;
+        }
+    }
+    for k in i..pairs {
+        out[k] = single(a, b, k);
+    }
+    if a.len() % 2 != 0 {
+        out[pairs] = edge(a[a.len() - 1], b[b.len() - 1]);
+    }
+}
+
+/// Both paths use a tight destination and ignore stride padding on the source.
+#[never_panics]
+pub fn down2(input: &[u8], plane: layout::Plane, output: &mut [u8], vector: bool) -> Result<(), Error> {
+    if !matches!(plane.format, layout::Pixel::Gray8) { return Err(Error::Format); }
+    let (width, height, stride) = (plane.width, plane.height, plane.stride);
+    let checked = layout::packed(width, height, stride, layout::Pixel::Gray8, input.len())
+        .map_err(|_| Error::Input)?;
+    if checked.extent != plane.extent || plane.pixel_bytes != 1 || plane.row_bytes != width {
+        return Err(Error::Input);
+    }
+    let cols = width / 2 + width % 2;
+    let rows = height / 2 + height % 2;
+    if cols.checked_mul(rows) != Some(output.len()) { return Err(Error::Output); }
+    let mut pos = 0usize;
+    let mut dest = 0usize;
+    for y in 0..rows {
+        if pos > input.len() || stride > input.len() - pos { return Err(Error::Input); }
+        let a = &input[pos..pos + width];
+        pos += stride;
+        let b = if y + 1 == rows && height % 2 == 1 {
+            a
+        } else {
+            if pos > input.len() || stride > input.len() - pos { return Err(Error::Input); }
+            let next = &input[pos..pos + width];
+            pos += stride;
+            next
+        };
+        if dest > output.len() || cols > output.len() - dest { return Err(Error::Output); }
+        row(a, b, &mut output[dest..dest + cols], vector);
+        dest += cols;
+    }
+    Ok(())
+}

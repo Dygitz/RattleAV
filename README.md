@@ -96,6 +96,10 @@ For an input error, stdout stays empty and stderr receives one diagnostic.
 The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
 packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.
 
+The [2× downscaler](docs/scale.md) halves a Gray8 plane with a 2 × 2 box
+filter. Its scalar and SIMD paths use the same rounding rule, including
+odd edges. See the [same-CPU benchmark](docs/scale.md#same-cpu-throughput).
+
 The [WAV reader and writer](docs/wav.md) handle mono and stereo 16-bit
 little-endian PCM. The reader borrows the input samples and the writer
 returns a new RIFF file.
