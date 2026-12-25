@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from access_units.check import movie, prefix, vcl
 from avc.check import picture, record, sequence
 from cavlc.check import encode
+from inter import special
 from intra.inputs import START, frame, pattern, se, ue
 
 
@@ -119,7 +120,11 @@ if __name__ == "__main__":
         path = Path(folder) / "test.mp4"
         pinned(exe, path, reference)
         invalid(exe, path)
+        special(exe, path, reference)
         if reference:
             generated(exe, path, "64x64", 3, 1, 1, ":no-deblock=1")
             generated(exe, path, "318x182", 4, 3, 1)
             generated(exe, path, "1920x1080", 1, 4, 1)
+            generated(exe, path, "318x182", 24, 3, 9)
+            generated(exe, path, "640x360", 20, 1, 20, ":partitions=all")
+            generated(exe, path, "1920x1080", 3, 4, 12)

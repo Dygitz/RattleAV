@@ -1,0 +1,341 @@
+//! Single-reference progressive P prediction, ITU-T H.264 sections 8.4.1–8.4.2.
+use crate::avc::{Bits, Error};
+use crate::picture::{Frame, Info};
+
+// All accesses to the reference use coded plane dimensions, before cropping.
+// Clip each individual filter tap, including on the diagonal path.
+#[inline(always)]
+#[total]
+fn edge(v: i32, size: usize) -> Result<usize, Error>
+    ensures {
+        (i : _) → result ≡ Ok i →
+        (i < size) × (v <ℤ pos 0 → i ≡ 0)
+        × (pos size ≤ℤ v → i + 1 ≡ size)
+        × (pos 0 ≤ℤ v → v <ℤ pos size → pos i ≡ v)
+    }
+{
+    if size == 0 { return Err(Error::Malformed); }
+    if v < 0 { return Ok(0); }
+    Ok((v as usize).min(size - 1))
+}
+
+#[inline(always)]
+#[total]
+fn index(x: usize, y: usize, stride: usize, len: usize) -> Result<usize, Error>
+    ensures {
+        (i : _) → result ≡ Ok i →
+        (x < stride) × (i ≡ y * stride + x) × (i < len)
+    }
+{
+    if x >= stride { return Err(Error::Malformed); }
+    let i = y.checked_mul(stride).and_then(|v| v.checked_add(x)).ok_or(Error::Malformed)?;
+    if i >= len { return Err(Error::Malformed); }
+    Ok(i)
+}
+
+#[derive(Drop)]
+struct Plane<'a> {
+    data: &'a [u8],
+    width: usize,
+    height: usize,
+}
+
+impl Plane<'_> {
+    #[inline(always)]
+    #[never_panics]
+    fn at(&self, x: i32, y: i32) -> Result<u8, Error> {
+        let col = edge(x, self.width)?;
+        let row = edge(y, self.height)?;
+        Ok(self.data[index(col, row, self.width, self.data.len())?])
+    }
+
+    // Return the unrounded 6-tap result. The largest magnitude is 42 * 255.
+    #[never_panics]
+    fn six(&self, x: i32, y: i32, vertical: bool) -> Result<i16, Error> {
+        if x < -65536 || x > 65536 || y < -65536 || y > 65536 {
+            return Err(Error::Malformed);
+        }
+        let (u, v) = if vertical { (0, 1) } else { (1, 0) };
+        let a = self.at(x-2*u, y-2*v)? as i32 + self.at(x+3*u, y+3*v)? as i32;
+        let b = self.at(x-u, y-v)? as i32 + self.at(x+2*u, y+2*v)? as i32;
+        let c = self.at(x, y)? as i32 + self.at(x+u, y+v)? as i32;
+        Ok((a - 5*b + 20*c) as i16)
+    }
+
+    #[never_panics]
+    fn half(&self, x: i32, y: i32, vertical: bool) -> Result<u8, Error> {
+        Ok(clip((self.six(x, y, vertical)? as i32 + 16) >> 5))
+    }
+
+    // Retain all ten fractional bits until the second filter is complete.
+    #[never_panics]
+    fn diagonal(&self, x: i32, y: i32) -> Result<u8, Error> {
+        if y < -32768 || y > 32768 { return Err(Error::Malformed); }
+        let a = self.six(x, y-2, false)? as i32 + self.six(x, y+3, false)? as i32;
+        let b = self.six(x, y-1, false)? as i32 + self.six(x, y+2, false)? as i32;
+        let c = self.six(x, y, false)? as i32 + self.six(x, y+1, false)? as i32;
+        Ok(clip((a - 5*b + 20*c + 512) >> 10))
+    }
+
+    #[never_panics]
+    fn luma(&self, qx: i32, qy: i32) -> Result<u8, Error> {
+        let x = qx >> 2;
+        let y = qy >> 2;
+        let fx = qx & 3;
+        let fy = qy & 3;
+        if fx == 0 && fy == 0 { return self.at(x, y); }
+        let near_x = if fx == 3 { x + 1 } else { x };
+        let near_y = if fy == 3 { y + 1 } else { y };
+        if fy == 0 {
+            let h = self.half(x, y, false)?;
+            return Ok(if fx == 2 { h } else { mean(h, self.at(near_x, y)?) });
+        }
+        if fx == 0 {
+            let v = self.half(x, y, true)?;
+            return Ok(if fy == 2 { v } else { mean(v, self.at(x, near_y)?) });
+        }
+        if fx == 2 || fy == 2 {
+            let d = self.diagonal(x, y)?;
+            if fx == 2 && fy == 2 { return Ok(d); }
+            return Ok(mean(d, self.half(near_x, near_y, fy == 2)?));
+        }
+        Ok(mean(self.half(x, near_y, false)?, self.half(near_x, y, true)?))
+    }
+
+    // A quarter luma pixel equals an eighth chroma pixel on both axes.
+    #[never_panics]
+    fn chroma(&self, qx: i32, qy: i32) -> Result<u8, Error> {
+        let x = qx >> 3;
+        let y = qy >> 3;
+        let u = qx & 7;
+        let v = qy & 7;
+        if u < 0 || u > 7 || v < 0 || v > 7 { return Err(Error::Malformed); }
+        let a = self.at(x, y)? as i32;
+        if u == 0 && v == 0 { return Ok(a as u8); }
+        let b = self.at(x+1, y)? as i32;
+        let c = self.at(x, y+1)? as i32;
+        let d = self.at(x+1, y+1)? as i32;
+        let top = (8-u)*a + u*b;
+        let bottom = (8-u)*c + u*d;
+        if top < 0 || top > 2040 || bottom < 0 || bottom > 2040 { return Err(Error::Malformed); }
+        let total = (8-v)*top + v*bottom;
+        if total < 0 || total > 16320 { return Err(Error::Malformed); }
+        Ok(((total + 32) >> 6) as u8)
+    }
+}
+
+#[total]
+fn clip(x: i32) -> u8 {
+    if x < 0 { 0 } else if x > 255 { 255 } else { x as u8 }
+}
+
+#[total]
+fn mean(x: u8, y: u8) -> u8
+    ensures { result ≡ (x + y + 1) / 2 }
+{
+    ((x as u16 + y as u16 + 1) >> 1) as u8
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    available: bool,
+    inter: bool,
+    x: i32,
+    y: i32,
+}
+
+const NONE: Candidate = Candidate { available: false, inter: false, x: 0, y: 0 };
+
+#[total]
+fn cell(x: usize, y: usize) -> Result<usize, Error>
+    ensures {
+        (k : _) → result ≡ Ok k →
+        (x < 4) × (y < 4) × (k ≡ 4 * y + x) × (k < 16)
+    }
+{
+    if x >= 4 || y >= 4 { return Err(Error::Malformed); }
+    Ok(4*y+x)
+}
+
+// Coordinates are in 4x4 cells relative to the current macroblock. A future
+// partition in the same macroblock is unavailable. An intra neighbor is
+// available but has no reference and supplies a zero vector to the median.
+#[never_panics]
+fn neighbor(done: &[Info], cols: usize, mb: &Info, ready: &[bool; 16], x: i32, y: i32)
+    -> Result<Candidate, Error>
+{
+    if cols == 0 || cols > 120 || done.len() >= 8160 || x < -1 || x > 4 || y < -1 || y >= 4 {
+        return Err(Error::Malformed);
+    }
+    let col = (done.len() % cols) as i32 * 4 + x;
+    let row = (done.len() / cols) as i32 * 4 + y;
+    if col < 0 || row < 0 || col >= cols as i32 * 4 { return Ok(NONE); }
+    let col = col as usize;
+    let row = row as usize;
+    let k = cell(col % 4, row % 4)?;
+    let i = index(col / 4, row / 4, cols, 8161)?;
+    if i == done.len() {
+        if !ready[k] { return Ok(NONE); }
+        return Ok(Candidate { available: true, inter: true, x: mb.mx[k], y: mb.my[k] });
+    }
+    if i > done.len() || i < mb.slice || done[i].slice != mb.slice { return Ok(NONE); }
+    if done[i].intra { return Ok(Candidate { available: true, ..NONE }); }
+    Ok(Candidate { available: true, inter: true, x: done[i].mx[k], y: done[i].my[k] })
+}
+
+#[total]
+fn median(a: i32, b: i32, c: i32) -> i32 {
+    a.min(b).max(c.min(a.max(b)))
+}
+
+#[total]
+fn zero_skip(n: Candidate) -> bool {
+    !n.available || (n.inter && n.x == 0 && n.y == 0)
+}
+
+#[total]
+fn choose(a: Candidate, b: Candidate, c: Candidate, kind: u32, second: bool) -> (i32, i32) {
+    if kind == 5 && (zero_skip(a) || zero_skip(b)) { return (0, 0); }
+    let preferred = match (kind, second) {
+        (1, false) => b, // upper 16x8
+        (1, true) | (2, false) => a, // lower 16x8 or left 8x16
+        (2, true) => c, // right 8x16
+        _ => NONE,
+    };
+    if preferred.inter { return (preferred.x, preferred.y); }
+    if !b.available && !c.available { return (a.x, a.y); }
+    match (a.inter, b.inter, c.inter) {
+        (true, false, false) => (a.x, a.y),
+        (false, true, false) => (b.x, b.y),
+        (false, false, true) => (c.x, c.y),
+        _ => (median(a.x, b.x, c.x), median(a.y, b.y, c.y)),
+    }
+}
+
+#[never_panics]
+fn delta(b: &mut Bits) -> Result<i32, Error> {
+    let code = b.ue()?;
+    // Even opposite horizontal extremes are at most 16,383 units apart.
+    if code > 32766 { return Err(Error::Malformed); }
+    let n = ((code+1) / 2) as i32;
+    Ok(if code % 2 == 0 { -n } else { n })
+}
+
+#[never_panics]
+fn partition(bits: &mut Bits, kind: u32, cols: usize, done: &[Info], mb: &mut Info,
+             ready: &mut [bool; 16], x: usize, y: usize, w: usize, h: usize) -> Result<(), Error> {
+    if x >= 4 || y >= 4 || w == 0 || h == 0 || w > 4-x || h > 4-y {
+        return Err(Error::Malformed);
+    }
+    let u = x as i32;
+    let v = y as i32;
+    let a = neighbor(done, cols, mb, ready, u-1, v)?;
+    let b = neighbor(done, cols, mb, ready, u, v-1)?;
+    let mut c = neighbor(done, cols, mb, ready, u + w as i32, v-1)?;
+    if !c.available { c = neighbor(done, cols, mb, ready, u-1, v-1)?; }
+    let (mut mx, mut my) = choose(a, b, c, kind, x != 0 || y != 0);
+    if kind != 5 {
+        mx = mx.checked_add(delta(bits)?).ok_or(Error::Malformed)?;
+        my = my.checked_add(delta(bits)?).ok_or(Error::Malformed)?;
+    }
+    if mx < -8192 || mx > 8191 || my < -2048 || my > 2047 { return Err(Error::Unsupported); }
+    for j in y..y+h {
+        for i in x..x+w {
+            let k = cell(i, j)?;
+            if ready[k] { return Err(Error::Malformed); }
+            ready[k] = true;
+            mb.mx[k] = mx;
+            mb.my[k] = my;
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn vectors(b: &mut Bits, kind: u32, cols: usize, done: &[Info], mb: &mut Info) -> Result<(), Error> {
+    let mut ready = [false; 16];
+    match kind {
+        0 | 5 => partition(b, kind, cols, done, mb, &mut ready, 0, 0, 4, 4)?,
+        1 => {
+            partition(b, kind, cols, done, mb, &mut ready, 0, 0, 4, 2)?;
+            partition(b, kind, cols, done, mb, &mut ready, 0, 2, 4, 2)?;
+        }
+        2 => {
+            partition(b, kind, cols, done, mb, &mut ready, 0, 0, 2, 4)?;
+            partition(b, kind, cols, done, mb, &mut ready, 2, 0, 2, 4)?;
+        }
+        3 | 4 => {
+            // With one active L0 reference no ref_idx_l0 bits occur.
+            let sub = [b.ue()?, b.ue()?, b.ue()?, b.ue()?];
+            for i in 0..4 {
+                let x = 2*(i % 2);
+                let y = 2*(i / 2);
+                let (w, h) = match sub[i] {
+                    0 => (2, 2),
+                    1 => (2, 1),
+                    2 => (1, 2),
+                    3 => (1, 1),
+                    _ => return Err(Error::Malformed),
+                };
+                for j in 0..2 {
+                    for k in 0..2 {
+                        if (k == 0 || w == 1) && (j == 0 || h == 1) {
+                            partition(b, kind, cols, done, mb, &mut ready, x+k, y+j, w, h)?;
+                        }
+                    }
+                }
+            }
+        }
+        _ => return Err(Error::Malformed),
+    }
+    for v in ready { if !v { return Err(Error::Malformed); } }
+    Ok(())
+}
+
+// The same 4x4 vector grid covers a 16x16 luma or 8x8 chroma macroblock.
+#[never_panics]
+fn compensate(src: &[u8], dst: &mut [u8], width: usize, height: usize,
+              n: usize, mb: &Info, chroma: bool) -> Result<(), Error> {
+    let size = if chroma { 8usize } else { 16 };
+    if width < size || width > 1920 || height < size || height > 1088 ||
+       width % size != 0 || height % size != 0 || src.len() != width * height ||
+       src.len() != dst.len() { return Err(Error::Malformed); }
+    let cols = width / size;
+    if cols == 0 || n >= cols * (height / size) { return Err(Error::Malformed); }
+    let left = (n % cols) * size;
+    let top = (n / cols) * size;
+    let p = Plane { data: src, width, height };
+    for j in 0..size {
+        for i in 0..size {
+            let k = cell(i / (size / 4), j / (size / 4))?;
+            let x = left + i;
+            let y = top + j;
+            if x >= 1920 || y >= 1088 { return Err(Error::Malformed); }
+            let q = if chroma { 8 } else { 4 };
+            let qx = mb.mx[k].checked_add(x as i32 * q).ok_or(Error::Malformed)?;
+            let qy = mb.my[k].checked_add(y as i32 * q).ok_or(Error::Malformed)?;
+            let value = if chroma { p.chroma(qx, qy)? } else { p.luma(qx, qy)? };
+            let at = index(x, y, width, dst.len())?;
+            dst[at] = value;
+        }
+    }
+    Ok(())
+}
+
+/// kind 0..4 is the P macroblock type. Kind 5 denotes an inferred P_Skip.
+/// On failure discard the current picture, its motion history and bit cursor.
+#[never_panics]
+pub(crate) fn predict(b: &mut Bits, kind: u32, reference: &Frame, out: &mut Frame,
+                      done: &[Info], mb: &mut Info) -> Result<(), Error> {
+    let w = reference.width;
+    let h = reference.height;
+    let n = done.len();
+    if w != out.width || h != out.height || w == 0 || h == 0 || w > 1920 || h > 1088 ||
+       w % 16 != 0 || h % 16 != 0 || n >= (w / 16) * (h / 16) || mb.slice > n || mb.intra {
+        return Err(Error::Malformed);
+    }
+    vectors(b, kind, w/16, done, mb)?;
+    compensate(&reference.y, &mut out.y, w, h, n, mb, false)?;
+    compensate(&reference.cb, &mut out.cb, w/2, h/2, n, mb, true)?;
+    compensate(&reference.cr, &mut out.cr, w/2, h/2, n, mb, true)
+}
