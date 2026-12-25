@@ -1,0 +1,50 @@
+mod layout;
+
+use layout::{Error, Pixel, packed, pcm, yuv420};
+
+fn audio() {
+    assert!(matches!(pcm(0, 0), Err(Error::Empty)));
+    let Ok(empty) = pcm(0, 2) else { panic!() };
+    assert!(empty.frames == 0 && empty.sample_offset(0, 0).is_err());
+    assert!(matches!(pcm(1, 1), Err(Error::PartialFrame)));
+    assert!(matches!(pcm(6, 2), Err(Error::PartialFrame)));
+    assert!(matches!(pcm(0, usize::MAX), Err(Error::Overflow)));
+    let Ok(stereo) = pcm(12, 2) else { panic!() };
+    assert!(stereo.frames == 3 && stereo.frame_bytes == 4);
+    assert!(matches!(stereo.sample_offset(2, 1), Ok(10)));
+    assert!(stereo.sample_offset(0, 2).is_err());
+    assert!(stereo.sample_offset(3, 0).is_err());
+    let Ok(large) = pcm(usize::MAX - 1, 1) else { panic!() };
+    let Ok(last) = large.sample_offset(large.frames - 1, 0) else { panic!() };
+    assert!(last == usize::MAX - 3);
+}
+
+fn images() {
+    assert!(matches!(packed(0, 1, 0, Pixel::Rgb8, 0), Err(Error::Empty)));
+    assert!(matches!(packed(1, 0, 4, Pixel::Rgba8, 0), Err(Error::Empty)));
+    assert!(matches!(packed(3, 2, 8, Pixel::Rgb8, 18), Err(Error::ShortStride)));
+    assert!(matches!(packed(3, 2, 12, Pixel::Rgb8, 23), Err(Error::ShortBuffer)));
+    let Ok(rgb) = packed(3, 2, 12, Pixel::Rgb8, 24) else { panic!() };
+    assert!(rgb.row_bytes == 9 && rgb.extent == 24);
+    assert!(matches!(rgb.pixel_offset(2, 1), Ok(18)));
+    assert!(rgb.pixel_offset(3, 0).is_err() && rgb.pixel_offset(0, 2).is_err());
+    let Ok(rgba) = packed(3, 2, 12, Pixel::Rgba8, 24) else { panic!() };
+    assert!(matches!(rgba.pixel_offset(2, 1), Ok(20)));
+    let Ok(yuv) = yuv420(5, 3, [8, 4, 3], [24, 8, 6]) else { panic!() };
+    assert!(matches!(yuv.y.pixel_offset(4, 2), Ok(20)));
+    assert!(matches!(yuv.cb.pixel_offset(2, 1), Ok(6)));
+    assert!(matches!(yuv.cr.pixel_offset(2, 1), Ok(5)));
+    assert!(yuv.cb.pixel_offset(3, 0).is_err());
+    assert!(matches!(yuv420(5, 3, [8, 4, 3], [24, 8, 5]), Err(Error::ShortBuffer)));
+    let max = usize::MAX;
+    assert!(matches!(packed(max, 1, max, Pixel::Rgb8, max), Err(Error::Overflow)));
+    assert!(matches!(packed(1, 2, max, Pixel::Gray8, max), Err(Error::Overflow)));
+    let Ok(wide) = packed(max, 1, max, Pixel::Gray8, max) else { panic!() };
+    let Ok(at) = wide.pixel_offset(max - 1, 0) else { panic!() };
+    assert!(at == max - 1);
+}
+
+fn main() {
+    audio();
+    images();
+}

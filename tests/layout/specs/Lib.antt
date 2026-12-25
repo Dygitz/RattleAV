@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌≤◌, ◌<◌
+from native.Nat use mul-le-mul_right, suc-mul
+
+-- For pixels take (width, height, size, stride). For interleaved PCM
+-- take (channels, frames, 2, frame_bytes). The layout constructors
+-- establish the two premises for every accepted descriptor.
+pub inside : (width height size stride bytes x y : ℕ) →
+    width * size ≤ stride → height * stride ≤ bytes →
+    x < width → y < height →
+    (x * size + size ≤ stride) × (y * stride + x * size + size ≤ bytes)
+inside width height size stride bytes x y row extent col line =
+    let a = mul-le-mul_right size col in
+    let b = mul-le-mul_right stride line in
+    (omega (a, suc-mul x size, row),
+     omega (a, b, suc-mul x size, suc-mul y stride, row, extent))
