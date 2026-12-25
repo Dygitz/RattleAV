@@ -91,6 +91,11 @@ For an input error, stdout stays empty and stderr receives one diagnostic.
 | 4 | Malformed | Truncated box or duplicate track ID |
 | 5 | Unsupported | Fragmented movie, subtitle track, URL or unsupported edit list |
 
+## Media libraries
+
+The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
+packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.
+
 ## Proofs, tests and performance
 
 ```sh
