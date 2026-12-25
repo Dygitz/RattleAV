@@ -1,0 +1,175 @@
+//! Decode a selected AAC-LC track. Intersect the unedited sample clock
+//! with one media edit, then publish only after validating the whole track.
+use crate::{movie, spectral, synthesis, timing, wav, writer, Error};
+use crate::boxes::Walker;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+
+#[total]
+fn audio_error(e: spectral::Error) -> Error {
+    use spectral::Error as A;
+    match e {
+        A::Io => Error::Io("cannot read AAC input"),
+        A::Unsupported => Error::Unsupported("expected supported AAC-LC syntax"),
+        A::Packets(p) => match writer::packet_error(p) {
+            writer::Error::Io => Error::Io("cannot read audio packets"),
+            writer::Error::Unsupported => Error::Unsupported("unsupported audio layout or edits"),
+            _ => Error::Audio,
+        },
+        _ => Error::Audio,
+    }
+}
+
+#[total]
+fn clock_error(e: timing::Error) -> Error {
+    match e {
+        timing::Error::Io => Error::Io("cannot read audio edits"),
+        timing::Error::UnsupportedEdit | timing::Error::Overflow =>
+            Error::Unsupported("unsupported AAC edit"),
+        _ => Error::Audio,
+    }
+}
+
+/// All positions are sample frames, even for stereo. The gap precedes the
+/// media segment and does not consume any of the decoder's output.
+#[derive(Clone, Copy)]
+struct Plan {
+    start: u64,
+    end: u64,
+    gap: u64,
+}
+
+#[never_panics]
+fn plan(rate: u32, scale: u32, duration: u64, declared: Option<u64>,
+        edit: Option<timing::Edit>) -> Result<Plan, Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (p.start < p.end) × (p.end ≤ duration)
+    }
+{
+    if duration == 0 { return Err(Error::Audio); }
+    let (candidate, ticks) = match edit {
+        None => (Plan { start: 0, end: duration, gap: 0 },
+                 timing::rescale(duration, rate, scale).map_err(clock_error)?),
+        Some(e) => {
+            if e.start >= duration || e.duration == 0 { return Err(Error::Audio); }
+            let gap = timing::rescale(e.delay, scale, rate).map_err(clock_error)?;
+            let available = duration - e.start;
+            let ticks = e.delay.checked_add(e.duration).ok_or(Error::Audio)?;
+            // Some muxers round tkhd up and elst down. Compare on the exact
+            // product clock to recognize the two adjacent ticks surrounding
+            // the media endpoint. Never treat a full tick of excess as padding.
+            let media = available as u128 * scale as u128;
+            let wanted = e.duration as u128 * rate as u128;
+            let ceil = wanted >= media && wanted - media < rate as u128;
+            let floor = wanted < media && media - wanted < rate as u128 &&
+                matches!(declared, Some(d) if d > ticks && d - ticks == 1);
+            let count = if ceil || floor {
+                available
+            } else {
+                let n = timing::rescale(e.duration, scale, rate).map_err(clock_error)?;
+                if n == 0 || n > available { return Err(Error::Audio); }
+                if n as u128 * scale as u128 != e.duration as u128 * rate as u128 {
+                    return Err(Error::Unsupported("AAC trim falls between samples"));
+                }
+                n
+            };
+            (Plan { start: e.start, end: e.start + count, gap }, ticks)
+        }
+    };
+    // Some muxers round tkhd up but round the edit to nearest.
+    if let Some(d) = declared {
+        if (d > ticks && d - ticks > 1) || (ticks > d && ticks - d > 1) {
+            return Err(Error::Audio);
+        }
+    }
+    Ok(candidate)
+}
+
+#[total]
+fn size(p: Plan, channels: usize) -> Result<usize, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (0 < n) × (36 + n < 2 ^ 32) ×
+        (n ≡ (p.gap + (p.end - p.start)) * (2 * channels))
+    }
+{
+    if p.end <= p.start || channels == 0 || channels > 2 { return Err(Error::Audio); }
+    let frames = p.gap as u128 + (p.end - p.start) as u128;
+    let bytes = frames * (2 * channels) as u128;
+    if bytes > (u32::MAX - 36) as u128 {
+        return Err(Error::Unsupported("AAC output exceeds RIFF size"));
+    }
+    Ok(bytes as usize)
+}
+
+/// Return offsets into one 1024-frame packet, in frames per channel.
+/// Clip the last packet to its declared duration before intersecting the edit.
+#[total]
+fn clip(p: Plan, base: u64, next: u64) -> Result<(usize, usize), Error>
+    ensures {
+        (r : _) → result ≡ Ok r →
+        (r.0 ≤ r.1) × (r.1 ≤ 1024) ×
+        (r.0 < r.1 → (p.start ≤ base + r.0) × (base + r.1 ≤ p.end) × (base + r.1 ≤ next))
+    }
+    ensures {
+        (r : _) → result ≡ Ok r → p.start < next → base < p.end →
+        (r.0 < r.1) × ((base + r.0 ≡ p.start) ⊎ (r.0 ≡ 0))
+        × ((base + r.1 ≡ p.end) ⊎ (base + r.1 ≡ next))
+    }
+{
+    if next <= base || next - base > 1024 || p.start >= p.end { return Err(Error::Audio); }
+    if next <= p.start || p.end <= base { return Ok((0, 0)); }
+    let begin = if p.start > base { p.start } else { base };
+    let end = if p.end < next { p.end } else { next };
+    Ok(((begin - base) as usize, (end - base) as usize))
+}
+
+#[unconfined]
+#[never_panics]
+pub(crate) fn write(w: &mut Walker, index: u32, staged: &mut File) -> Result<(), Error> {
+    let movie = movie::read(w).map_err(|e| Error::Writer(writer::header_error(e)))?;
+    let track = movie.tracks.get(index as usize).ok_or(Error::Usage("stream index out of range"))?;
+    if track.handler != movie::SOUN { return Err(Error::Unsupported("select an AAC track")); }
+    let mut stream = spectral::read(w, movie.timescale, track).map_err(audio_error)?;
+    let rate = stream.config.sample_rate;
+    let channels = stream.config.channels as usize;
+    if track.timescale != rate || stream.config.frame_samples != 1024 {
+        return Err(Error::Unsupported("expected one AAC clock tick per PCM frame"));
+    }
+    let duration = track.duration.ok_or(Error::Unsupported("missing AAC media duration"))?;
+    let edit = timing::edit(w, track).map_err(clock_error)?;
+    let p = plan(rate, movie.timescale, duration, track.track_duration, edit)?;
+    let bytes = size(p, channels)?;
+    let header = wav::pcm_header(rate, channels as u16, bytes).map_err(|_| Error::Audio)?;
+    staged.write_all(&header).map_err(|_| Error::Io("cannot write WAV header"))?;
+    // A seek in a fresh file followed by a write supplies zero-valued PCM
+    // for the empty edit, independently of the amount of silence.
+    if channels == 0 || channels > 2 || p.gap > u32::MAX as u64 { return Err(Error::Audio); }
+    let offset = 44 + p.gap * (2 * channels) as u64;
+    staged.seek(SeekFrom::Start(offset)).map_err(|_| Error::Io("cannot place WAV samples"))?;
+    let mut decoder = synthesis::Decoder::new().map_err(audio_error)?;
+    let mut base = 0u64;
+    while let Some(unit) = stream.next(w).map_err(audio_error)? {
+        let packet = &unit.packet;
+        if packet.offset != 0 { return Err(Error::Unsupported("AAC composition offsets")); }
+        let next = base.checked_add(packet.duration as u64).ok_or(Error::Audio)?;
+        if packet.decode != base || next > duration || (next < duration && packet.duration != 1024) {
+            return Err(Error::Audio);
+        }
+        let (begin, end) = clip(p, base, next)?;
+        // Decode every unit, including all preroll and samples beyond a trim.
+        let pcm = decoder.next(&unit.frame).map_err(audio_error)?;
+        if pcm.len() != 1024 * channels { return Err(Error::Audio); }
+        let mut block = Vec::with_capacity(4096);
+        for &sample in &pcm[begin * channels..end * channels] {
+            block.extend_from_slice(&sample.to_le_bytes());
+        }
+        staged.write_all(&block).map_err(|_| Error::Io("cannot write WAV data"))?;
+        base = next;
+    }
+    if base != duration { return Err(Error::Audio); }
+    let position = staged.seek(SeekFrom::Current(0)).map_err(|_| Error::Io("cannot check WAV length"))?;
+    if position != 44 + bytes as u64 { return Err(Error::Audio); }
+    Ok(())
+}

@@ -74,6 +74,22 @@ fn format(rate: u32, channels: u16, bytes: usize) -> Result<(layout::Pcm, u32), 
     Ok((pcm, byte_rate as u32))
 }
 
+/// Stream a known number of PCM bytes without retaining the full recording.
+/// The caller is responsible for writing exactly this many bytes after the header.
+#[never_panics]
+pub fn pcm_header(rate: u32, channels: u16, bytes: usize) -> Result<Vec<u8>, Error>
+    ensures {
+        (h : _) → result ≡ Ok h →
+        (bytes + 36 < 2 ^ 32) × (0 < channels) × (channels ≤ 2) ×
+        (rate * (2 * channels) < 2 ^ 32) × (0 < rate) ×
+        (h ≡ specs.header channels rate (rate * (2 * channels)) bytes)
+    }
+{
+    let (_, byte_rate) = format(rate, channels, bytes)?;
+    if bytes > (u32::MAX - 36) as usize { return Err(Error::TooLarge); }
+    Ok(header(channels, rate, byte_rate, bytes as u32))
+}
+
 /// Produce a canonical file with a 16-byte fmt body and one data chunk.
 #[never_panics]
 pub fn write(rate: u32, channels: u16, samples: &[u8]) -> Result<Vec<u8>, Error>
@@ -84,9 +100,7 @@ pub fn write(rate: u32, channels: u16, samples: &[u8]) -> Result<Vec<u8>, Error>
         (file ≡ specs.wav_encode channels rate samples.now)
     }
 {
-    let (_, byte_rate) = format(rate, channels, samples.len())?;
-    if samples.len() > (u32::MAX - 36) as usize { return Err(Error::TooLarge); }
-    let mut out = header(channels, rate, byte_rate, samples.len() as u32);
+    let mut out = pcm_header(rate, channels, samples.len())?;
     append(&mut out, samples);
     Ok(out)
 }

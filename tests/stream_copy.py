@@ -72,7 +72,7 @@ class StreamCopy(unittest.TestCase):
                 self.run_command([*prefix, "-map", value, *suffix], 2)
         for args in (self.mapped(0, 1, 0), self.mapped(1, "01"), self.mapped(0, 2),
                      [*prefix, "-map"], [*prefix, "-map", *suffix],
-                     [*prefix, "-map", "0:0", "-c", "pcm_s16le", self.dest],
+                     [*prefix, "-map", "0:0", "-map", "0:1", "-c", "pcm_s16le", self.dest],
                      [*prefix, "-map", "0:1", "-c", "copy", "-f", "hls", self.dest]):
             self.run_command(args, 2)
         self.assertEqual(list(self.root.iterdir()), [self.source])

@@ -66,6 +66,14 @@ the reconstruction error and signal-to-noise ratio against a pinned
 floating-point decoder. These numerical tolerances apply to the fixtures.
 Noise substitution uses a deterministic sequence for comparison.
 
+## AAC-LC extraction
+
+The [WAV extractor](extract.md) bounds each packet intersection to the
+selected interval and 1,024 frames. Its size contract accounts for initial
+silence, both channels when present and the RIFF size limit. The WAV writer
+proves that the header matches the specified PCM parameters. [CLI tests](../tests/test_extract.py)
+check complete audio, trimmed output, edit rounding and failed publication.
+
 ## Fragmented MP4
 
 The [fragment reader](fragments.md) proves signed offset arithmetic, the
