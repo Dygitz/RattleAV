@@ -1,0 +1,175 @@
+//! Select whole samples on a single AVC track without translating slice data.
+use crate::boxes::{Span, Walker};
+use crate::{fragments, hls, movie, packets, sample, timing, writer};
+use writer::{Error, Plan, Timeline, box_error, required, reject};
+
+#[derive(Clone, Copy)]
+pub struct Clip {
+    pub moov: Span,
+    pub track: movie::Track,
+    pub scale: u32,
+    pub duration: u64,
+}
+
+#[derive(Drop)]
+pub struct Sequence {
+    plan: Plan,
+    pub timeline: Timeline,
+}
+
+#[total]
+fn syntax(e: fragments::Error) -> Error {
+    match e {
+        fragments::Error::Io => Error::Io,
+        fragments::Error::Unsupported | fragments::Error::Limit => Error::Unsupported,
+        _ => Error::Malformed,
+    }
+}
+
+// Never snap the requested time to a nearby track tick.
+#[total]
+fn exact(us: u64, scale: u32) -> Result<u64, Error>
+    ensures { (n : _) → result ≡ Ok n → (0 < scale) × (n * 1000000 ≡ us * scale) }
+{
+    let num = us as u128 * scale as u128;
+    let n = num / 1_000_000;
+    if scale == 0 || n > u64::MAX as u128 || n * 1_000_000 != num {
+        return Err(Error::Unsupported);
+    }
+    Ok(n as u64)
+}
+
+// Cover the last media tick even when the movie clock is coarser.
+#[total]
+fn movie_ticks(ticks: u64, rate: u32, scale: u32) -> Result<u64, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (0 < n) × (n ≡ (ticks * scale + rate - 1) / rate)
+    }
+{
+    if rate == 0 || scale == 0 || ticks == 0 { return Err(Error::Malformed); }
+    let n = (ticks as u128 * scale as u128 + rate as u128 - 1) / rate as u128;
+    if n == 0 || n >= u64::MAX as u128 { return Err(Error::Unsupported); }
+    Ok(n as u64)
+}
+
+#[unconfined]
+#[never_panics]
+pub fn read(w: &mut Walker) -> Result<Clip, Error> {
+    let m = movie::read(w).map_err(writer::header_error)?;
+    if m.tracks.len() != 1 || m.tracks[0].handler != movie::VIDE {
+        return Err(Error::Unsupported);
+    }
+    let track = m.tracks[0];
+    let duration = track.duration.ok_or(Error::Unsupported)?;
+    let length = movie_ticks(duration, track.timescale, m.timescale)?;
+    if m.duration != Some(length) || track.track_duration != Some(length) {
+        return Err(Error::Unsupported);
+    }
+    if let Some(e) = timing::edit(w, &track).map_err(|e| match e {
+        timing::Error::Io => Error::Io,
+        timing::Error::UnsupportedEdit => Error::Unsupported,
+        _ => Error::Malformed,
+    })? {
+        if e.delay != 0 || e.start != 0 || e.duration != length { return Err(Error::Unsupported); }
+    }
+    let desc = sample::read(w, &track).map_err(|e| match e {
+        sample::Error::Io => Error::Io,
+        sample::Error::Unsupported => Error::Unsupported,
+        _ => Error::Malformed,
+    })?;
+    if desc.tag != sample::AVC1 { return Err(Error::Unsupported); }
+    hls::config(w, desc.config).map_err(syntax)?;
+    // Do not silently discard track dependencies or sample groups during editing.
+    let minf = required(w, track.mdia, 0x6d696e66)?;
+    let stbl = required(w, minf, 0x7374626c)?;
+    reject(w, track.trak, 0x74726566)?;
+    for tag in [0x7361696f, 0x7361697a, 0x73647470, 0x73677064, 0x73626770] {
+        reject(w, stbl, tag)?;
+    }
+    let moov = w.movie().map_err(box_error)?;
+    Ok(Clip { moov, track, scale: m.timescale, duration })
+}
+
+#[total]
+pub fn new() -> Sequence {
+    Sequence {
+        plan: writer::empty(),
+        timeline: Timeline { deltas: Vec::new(), sync: Vec::new(), ticks: 0 },
+    }
+}
+
+// Check that the source interval is contained in the requested cut, and
+// that its rebased decode time is exactly the current output cursor.
+#[total]
+fn advance(clock: &mut u64, base: u64, start: u64, end: u64, dts: u64, delta: u32)
+    -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt →
+        (start ≤ dts) × (0 < delta) × (dts + delta ≤ end)
+        × (clock.old + start ≡ base + dts)
+        × (clock.new ≡ clock.old + delta) × (clock.old < clock.new)
+    }
+{
+    if dts < start || dts > end || delta == 0 || delta as u64 > end - dts {
+        return Err(Error::Unsupported);
+    }
+    if *clock < base || *clock - base != dts - start { return Err(Error::Unsupported); }
+    *clock = clock.checked_add(delta as u64).ok_or(Error::Unsupported)?;
+    Ok(())
+}
+
+/// Discard the sequence on error. The caller must keep all inputs stable.
+#[unconfined]
+#[never_panics]
+pub fn append(w: &mut Walker, clip: &Clip, seq: &mut Sequence, start: u64, end: u64)
+    -> Result<(), Error>
+{
+    if start >= end || end > clip.duration { return Err(Error::Unsupported); }
+    let mut stream = packets::read(w, clip.scale, &clip.track).map_err(writer::packet_error)?;
+    if stream.count() as u64 > writer::MAX_SAMPLES as u64 { return Err(Error::Unsupported); }
+    let base = seq.timeline.ticks;
+    let mut consumed = 0;
+    while let Some(p) = stream.next(w).map_err(writer::packet_error)? {
+        if p.duration == 0 || p.dts != p.decode as i128 || p.pts != p.dts {
+            return Err(Error::Unsupported);
+        }
+        consumed = p.decode.checked_add(p.duration as u64).ok_or(Error::Malformed)?;
+        if consumed > clip.duration { return Err(Error::Malformed); }
+        if p.decode < start || p.decode >= end { continue; }
+        advance(&mut seq.timeline.ticks, base, start, end, p.decode, p.duration)?;
+        if p.decode == start && !p.sync { return Err(Error::Unsupported); }
+        let s = p.sample;
+        let stop = s.offset.checked_add(s.size as u64).ok_or(Error::Malformed)?;
+        let span = Span { start: s.offset, end: stop, depth: 0 };
+        hls::picture(w, span, p.sync).map_err(syntax)?;
+        if seq.timeline.deltas.len() >= writer::MAX_SAMPLES { return Err(Error::Unsupported); }
+        if p.sync { seq.timeline.sync.push(seq.timeline.deltas.len() as u32 + 1); }
+        seq.timeline.deltas.push(p.duration);
+        writer::push_sample(&mut seq.plan, s.offset, s.size)?;
+    }
+    if consumed != clip.duration { return Err(Error::Malformed); }
+    if seq.timeline.ticks <= base || seq.timeline.ticks - base != end - start {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[never_panics]
+pub fn finish(w: &mut Walker, clip: &Clip, mut seq: Sequence) -> Result<Plan, Error> {
+    let length = movie_ticks(seq.timeline.ticks, clip.track.timescale, clip.scale)?;
+    writer::edited(w, clip.moov, &clip.track, &mut seq.plan, &seq.timeline, length)?;
+    Ok(seq.plan)
+}
+
+#[unconfined]
+#[never_panics]
+pub fn trim(w: &mut Walker, from_us: u64, to_us: u64) -> Result<Plan, Error> {
+    let clip = read(w)?;
+    let start = exact(from_us, clip.track.timescale)?;
+    let end = exact(to_us, clip.track.timescale)?;
+    let mut seq = new();
+    append(w, &clip, &mut seq, start, end)?;
+    finish(w, &clip, seq)
+}

@@ -39,6 +39,14 @@ To check a default all-track copy independently, install ffprobe and run the com
 python3 -B fixtures/roundtrip.py input.mp4 output.mp4
 ```
 
+## Trim a video
+
+[Trim one H.264 track](docs/trim.md) without re-encoding. The start must be a sync IDR picture and the end must fall on a sample boundary. Both times are exact decimal seconds. The end is excluded. This requires video without frame reordering.
+
+```sh
+build/rattleav -i input.mp4 -ss 1 -to 2.36 -c copy clip.mp4
+```
+
 ## Package local HLS
 
 ```sh

@@ -14,7 +14,7 @@ build/rattleav -i fixtures/generated/pair-end.mp4 -c copy build/both.mp4
 build/rattleprobe -show_streams build/both.mp4
 ```
 
-Use `-i INPUT -c copy OUTPUT` to copy all tracks in movie order. The CLI also accepts standalone `--help`, [HLS packaging](hls.md) and [FLAC conversion](flac.md). Both paths must be local UTF-8 paths. Use `./-input.mp4` for a name starting with a dash. The runtime needs no FFmpeg installation. There is no overwrite flag or encoder.
+Use `-i INPUT -c copy OUTPUT` to copy all tracks in movie order. The CLI also accepts standalone `--help`, [AVC trimming](trim.md), [HLS packaging](hls.md) and [FLAC conversion](flac.md). Both paths must be local UTF-8 paths. Use `./-input.mp4` for a name starting with a dash. The runtime needs no FFmpeg installation. There is no overwrite flag or encoder.
 
 ## Select tracks
 
