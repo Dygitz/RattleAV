@@ -3,7 +3,7 @@
 **RattleAV** inspects local MP4 and WebM files, copies compressed tracks into new MP4s and decodes a subset of FLAC to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
 
 - `rattleprobe` prints track metadata as JSON and seeks past media payloads. It reads MP4 movie headers at either end of a file and [VP9 and Opus tracks in WebM](docs/webm.md).
-- [`rattleav`](docs/copy.md) copies every supported H.264 and AAC-LC track without re-encoding. It also [converts FLAC to PCM16 WAV](docs/flac.md). Both operations refuse to overwrite an existing path.
+- [`rattleav`](docs/copy.md) copies every supported H.264 and AAC-LC track without re-encoding. It also [packages fragmented MP4 as local HLS](docs/hls.md) and [converts FLAC to PCM16 WAV](docs/flac.md). Each operation requires a new destination.
 
 [v0.1 preview notes](docs/preview.md) · [Probe compatibility](docs/rattleprobe-v0.1.md) · [Proof coverage](docs/proof-coverage.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md)
 
@@ -32,6 +32,16 @@ To check a copy independently, install ffprobe and run the command below. The [r
 ```sh
 python3 -B fixtures/roundtrip.py input.mp4 output.mp4
 ```
+
+## Package local HLS
+
+```sh
+build/rattleav -i fragmented.mp4 -c copy -f hls presentation
+```
+
+Open `presentation/index.m3u8` in an HLS player. The [packager](docs/hls.md)
+accepts one H.264 video track with a new IDR picture at each fragment
+boundary. It copies the existing fragments without starting a server.
 
 ## Convert FLAC to WAV
 
@@ -109,7 +119,7 @@ For an input error, stdout stays empty and stderr receives one diagnostic.
 The [fragmented MP4 reader](docs/fragments.md) returns packet byte ranges,
 timestamps and sync flags by track. Call `fragments::read` for a joined file or
 `fragments::read_segments` for separate initialization and media files.
-The MP4 commands still require ordinary, unfragmented files.
+The probe and MP4-to-MP4 copy commands still require unfragmented MP4.
 
 The [H.264 intra decoder](docs/intra.md) accepts a single Annex B IDR picture
 in a small Constrained Baseline subset. `intra::decode` returns 8-bit Y, Cb

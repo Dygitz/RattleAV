@@ -42,6 +42,7 @@ python3 -B tests/cli.py "$work/rattleprobe"
 python3 -B tests/test_webm.py "$work/rattleprobe" ${RATTLE_FIXTURES:+"$RATTLE_FIXTURES"}
 verify rattleav copy
 python3 -B tests/stream_copy.py "$work/rattleav" "$work/rattleprobe"
+python3 -B tests/test_hls.py "$work/rattleav"
 python3 -B tests/test_flac.py "$work/rattleav" ${RATTLE_FIXTURES:+"$RATTLE_FIXTURES"}
 if [[ -n ${RATTLE_FIXTURES:-} ]]; then
     python3 -B tests/test_roundtrip.py "$work/rattleav" "$RATTLE_FIXTURES"

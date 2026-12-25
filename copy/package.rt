@@ -1,0 +1,80 @@
+//! Publish the whole local VOD in one rename. The parent must be stable.
+use crate::{boxes::{Span, Walker}, hls, terminated, Error, AT_FDCWD};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::linux;
+
+#[unconfined]
+fn create(path: &str) -> Result<File, Error> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+        .map_err(|_| Error::Io("cannot create HLS file"))
+}
+
+#[unconfined]
+fn finish(file: File) -> Result<(), Error> {
+    if linux::fsync(file.as_raw_fd().cast_unsigned()) != 0 {
+        return Err(Error::Io("cannot sync HLS file"));
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn copy_range(w: &mut Walker, span: Span, path: &str, buf: &mut [u8]) -> Result<(), Error> {
+    let mut file = create(path)?;
+    if span.end <= span.start || buf.is_empty() { return Err(Error::Io("invalid HLS range")); }
+    let len = span.end - span.start;
+    let mut pos = 0;
+    while pos < len {
+        let n = (len - pos).min(buf.len() as u64) as usize;
+        w.read_at(span, pos, &mut buf[..n]).map_err(|_| Error::Io("cannot read fragment"))?;
+        file.write_all(&buf[..n]).map_err(|_| Error::Io("cannot write fragment"))?;
+        pos += n as u64;
+    }
+    finish(file)
+}
+
+#[unconfined]
+fn write(w: &mut Walker, plan: &hls::Plan, dir: &str) -> Result<(), Error> {
+    let mut buf = vec![0u8; 65536];
+    copy_range(w, plan.init, format!("{}/init.mp4", dir).as_str(), &mut buf)?;
+    for part in &plan.segments {
+        let name = format!("{}/seg-{}.m4s", dir, part.number);
+        copy_range(w, part.bytes, name.as_str(), &mut buf)?;
+    }
+    let mut index = create(format!("{}/index.m3u8", dir).as_str())?;
+    index.write_all(plan.playlist.as_bytes()).map_err(|_| Error::Io("cannot write playlist"))?;
+    finish(index)
+}
+
+#[unconfined]
+pub fn run(w: &mut Walker, output: &str) -> Result<(), Error> {
+    let plan = hls::plan(w).map_err(Error::Hls)?;
+    let dir = format!("{}.rattleav-{}", output, std::process::id());
+    let source = format!("{}\0", dir);
+    let target = format!("{}\0", output);
+    let src = source.as_bytes();
+    let dst = target.as_bytes();
+    if src.len() > 4096 || dst.len() > 4096 || !terminated(src) || !terminated(dst) {
+        return Err(Error::Io("invalid HLS output path"));
+    }
+    if linux::mkdirat(AT_FDCWD, src, 0o700) != 0 {
+        return Err(Error::Io("cannot create private HLS directory"));
+    }
+    let error = match write(w, &plan, dir.as_str()) {
+        Ok(()) => {
+            // RENAME_NOREPLACE also protects an empty directory created by a racing writer.
+            if linux::renameat2(AT_FDCWD, src, AT_FDCWD, dst, 1) == 0 { return Ok(()); }
+            Error::Io("cannot publish HLS directory without replacement")
+        }
+        Err(e) => e,
+    };
+    // Only remove known names from the private directory we just created.
+    let _ = fs::remove_file(format!("{}/index.m3u8", dir));
+    for part in &plan.segments {
+        let _ = fs::remove_file(format!("{}/seg-{}.m4s", dir, part.number));
+    }
+    let _ = fs::remove_file(format!("{}/init.mp4", dir));
+    let _ = fs::remove_dir(dir);
+    Err(error)
+}
