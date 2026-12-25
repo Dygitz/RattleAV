@@ -1,0 +1,278 @@
+//! One zlib stream for PNG, with an exact bound supplied by the image layout.
+//! RFC 1950 wrapper and RFC 1951 stored, fixed and dynamic DEFLATE blocks.
+#[derive(Debug, Drop)]
+pub enum Error {
+    Invalid,
+    Checksum,
+    Size,
+}
+
+#[derive(Drop)]
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Bits<'_> {
+    #[total]
+    fn bit(&mut self) -> Result<u16, Error>
+        ensures {
+            (v : _) → result ≡ Ok v → (v < 2) × (self.new.pos ≡ self.old.pos + 1)
+            × (self.new.pos ≤ 8 * length self.old.data.now)
+        }
+    {
+        let b = *self.data.get(self.pos / 8).ok_or(Error::Invalid)?;
+        let v = (b >> (self.pos % 8)) & 1;
+        self.pos = self.pos.checked_add(1).ok_or(Error::Invalid)?;
+        Ok(v as u16)
+    }
+
+    // Numeric fields arrive least significant bit first.
+    #[never_panics]
+    fn field(&mut self, width: usize) -> Result<u16, Error> {
+        if width > 16 { return Err(Error::Invalid); }
+        let mut v = 0u16;
+        for i in 0..width {
+            v |= self.bit()? << i;
+        }
+        Ok(v)
+    }
+
+    #[total]
+    fn align(&mut self) -> Result<(), Error> {
+        self.pos = self.pos.checked_add(7).ok_or(Error::Invalid)? & !7;
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+struct Tree {
+    counts: [u16; 16],
+    symbols: [u16; 288],
+}
+
+#[derive(Clone, Copy)]
+enum Alphabet { Widths, Literals, Distances }
+
+// Canonical codes in increasing width, then increasing symbol order.
+// Track unassigned prefixes at each depth to detect oversubscribed trees.
+#[never_panics]
+fn tree(widths: &[u16], alphabet: Alphabet) -> Result<Tree, Error> {
+    if widths.len() > 288 { return Err(Error::Invalid); }
+    let mut counts = [0u16; 16];
+    for &w in widths {
+        if w > 15 { return Err(Error::Invalid); }
+        if w != 0 {
+            counts[w as usize] = counts[w as usize].checked_add(1).ok_or(Error::Invalid)?;
+        }
+    }
+    let mut start = [0usize; 16];
+    let mut assigned = 0usize;
+    let mut free = 1usize;
+    for i in 1..16 {
+        let count = counts[i] as usize;
+        if free > 16384 || assigned > 288 || count > free * 2 { return Err(Error::Invalid); }
+        start[i] = assigned;
+        assigned += count;
+        free = free * 2 - count;
+    }
+    // A one-bit singleton leaves one branch unused. Literal-only blocks
+    // need no distance code. Decoding a match with that tree still fails.
+    if free != 0 {
+        let allowed = match alphabet {
+            Alphabet::Widths => false,
+            Alphabet::Literals => assigned == 1 && counts[1] == 1,
+            Alphabet::Distances => assigned == 0 || (assigned == 1 && counts[1] == 1),
+        };
+        if !allowed { return Err(Error::Invalid); }
+    }
+    let mut symbols = [0u16; 288];
+    for i in 0..widths.len() {
+        let w = widths[i] as usize;
+        if w == 0 { continue; }
+        if w > 15 || start[w] >= 288 { return Err(Error::Invalid); }
+        symbols[start[w]] = i as u16;
+        start[w] += 1;
+    }
+    Ok(Tree { counts, symbols })
+}
+
+// Huffman code bits arrive most significant first. Remove the completed
+// interval at each width before extending the residual prefix by one bit.
+#[never_panics]
+fn symbol(bits: &mut Bits, tree: &Tree) -> Result<usize, Error> {
+    let mut prefix = 0usize;
+    let mut base = 0usize;
+    for width in 1..16 {
+        prefix = (prefix << 1) | bits.bit()? as usize;
+        let n = tree.counts[width] as usize;
+        if base > 288 { return Err(Error::Invalid); }
+        if prefix < n {
+            let value = *tree.symbols.get(base + prefix).ok_or(Error::Invalid)?;
+            return Ok(value as usize);
+        }
+        prefix -= n;
+        base += n;
+    }
+    Err(Error::Invalid)
+}
+
+#[never_panics]
+fn fixed() -> Result<(Tree, Tree), Error> {
+    let mut literals = [8u16; 288];
+    for i in 144..256 { literals[i] = 9; }
+    for i in 256..280 { literals[i] = 7; }
+    Ok((tree(&literals, Alphabet::Literals)?, tree(&[5; 32], Alphabet::Distances)?))
+}
+
+#[never_panics]
+fn dynamic(bits: &mut Bits) -> Result<(Tree, Tree), Error> {
+    let nlit = 257 + bits.field(5)? as usize;
+    let ndist = 1 + bits.field(5)? as usize;
+    let ncode = 4 + bits.field(4)? as usize;
+    if nlit > 286 || ndist > 32 || ncode > 19 { return Err(Error::Invalid); }
+    let order = [16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let mut widths = [0u16; 19];
+    for i in 0..ncode {
+        let k = order[i];
+        if k >= 19 { return Err(Error::Invalid); }
+        widths[k] = bits.field(3)?;
+    }
+    let codes = tree(&widths, Alphabet::Widths)?;
+    let mut all = Vec::new();
+    let total = nlit + ndist;
+    // A run can cross the boundary between literal and distance lengths.
+    while all.len() < total {
+        let code = symbol(bits, &codes)?;
+        if code > 18 { return Err(Error::Invalid); }
+        let (w, repeat) = match code {
+            16 => (*all.last().ok_or(Error::Invalid)?, 3 + bits.field(2)? as usize),
+            17 => (0, 3 + bits.field(3)? as usize),
+            18 => (0, 11 + bits.field(7)? as usize),
+            _ => (code as u16, 1usize),
+        };
+        if repeat > total - all.len() { return Err(Error::Invalid); }
+        for _ in 0..repeat { all.push(w); }
+    }
+    if all.len() != total || all[256] == 0 { return Err(Error::Invalid); }
+    Ok((tree(&all[..nlit], Alphabet::Literals)?, tree(&all[nlit..], Alphabet::Distances)?))
+}
+
+// RFC 1951 section 3.2.5. Extra bits choose a value within a code's range.
+#[never_panics]
+fn match_length(bits: &mut Bits, code: usize) -> Result<usize, Error> {
+    if code < 257 || code > 285 { return Err(Error::Invalid); }
+    let base = [3u16, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27,
+                31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    let extra = if code < 265 || code == 285 { 0 } else { 1 + (code - 265) / 4 };
+    let n = base[code - 257] as usize + bits.field(extra)? as usize;
+    if code == 284 && n > 257 { return Err(Error::Invalid); }
+    Ok(n)
+}
+
+#[never_panics]
+fn distance(bits: &mut Bits, code: usize) -> Result<usize, Error> {
+    if code > 29 { return Err(Error::Invalid); }
+    let base = [1u16, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
+                193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+                8193, 12289, 16385, 24577];
+    let extra = if code < 4 { 0 } else { code / 2 - 1 };
+    Ok(base[code] as usize + bits.field(extra)? as usize)
+}
+
+#[never_panics]
+fn compressed(bits: &mut Bits, trees: &(Tree, Tree), out: &mut Vec<u8>,
+              expected: usize, window: usize) -> Result<(), Error> {
+    loop {
+        let code = symbol(bits, &trees.0)?;
+        if code == 256 { return Ok(()); }
+        if out.len() >= expected { return Err(Error::Size); }
+        if code < 256 {
+            out.push(code as u8);
+            continue;
+        }
+        let n = match_length(bits, code)?;
+        if n > expected - out.len() { return Err(Error::Size); }
+        let d = symbol(bits, &trees.1)?;
+        let back = distance(bits, d)?;
+        if back == 0 || back > window { return Err(Error::Invalid); }
+        // Read from the growing output. A run may overlap its own source.
+        for _ in 0..n {
+            if back > out.len() { return Err(Error::Invalid); }
+            let value = out[out.len() - back];
+            out.push(value);
+        }
+    }
+}
+
+#[never_panics]
+fn stored(bits: &mut Bits, out: &mut Vec<u8>, expected: usize) -> Result<(), Error> {
+    bits.align()?;
+    let len = bits.field(16)?;
+    if bits.field(16)? != !len { return Err(Error::Invalid); }
+    let n = len as usize;
+    if out.len() > expected || n > expected - out.len() { return Err(Error::Size); }
+    let at = bits.pos / 8;
+    let end = at.checked_add(n).ok_or(Error::Invalid)?;
+    if end > bits.data.len() { return Err(Error::Invalid); }
+    out.extend_from_slice(&bits.data[at..end]);
+    bits.pos = end.checked_mul(8).ok_or(Error::Invalid)?;
+    Ok(())
+}
+
+// Use a wider sum so even arbitrary inputs cannot wrap before reduction.
+#[total]
+fn add_mod(a: u32, b: u32) -> u32
+    ensures { result ≡ (a + b) % 65521 }
+{
+    ((a as u64 + b as u64) % 65521) as u32
+}
+
+#[never_panics]
+fn adler(data: &[u8]) -> u32 {
+    let mut sum = 1u32;
+    let mut cumulative = 0u32;
+    for &b in data {
+        sum = add_mod(sum, b as u32);
+        cumulative = add_mod(cumulative, sum);
+    }
+    (cumulative << 16) | sum
+}
+
+/// Accept exactly one stream without a preset dictionary. Check the caller's
+/// size on every expansion and reject extra bytes after the final block.
+#[never_panics]
+pub fn decode(input: &[u8], expected: usize) -> Result<Vec<u8>, Error>
+    ensures { (v : _) → result ≡ Ok v → length v ≡ expected }
+{
+    if input.len() < 6 { return Err(Error::Invalid); }
+    let cmf = input[0];
+    let flg = input[1];
+    if cmf & 15 != 8 || cmf > 127 || flg & 32 != 0 || u16::from_be_bytes([cmf, flg]) % 31 != 0 {
+        return Err(Error::Invalid);
+    }
+    let window = 256usize << (cmf >> 4);
+    let end = input.len() - 4;
+    let mut bits = Bits { data: &input[2..end], pos: 0 };
+    let mut out = Vec::new();
+    let common = fixed()?;
+    loop {
+        let last = bits.bit()?;
+        match bits.field(2)? {
+            0 => stored(&mut bits, &mut out, expected)?,
+            1 => compressed(&mut bits, &common, &mut out, expected, window)?,
+            2 => {
+                let trees = dynamic(&mut bits)?;
+                compressed(&mut bits, &trees, &mut out, expected, window)?;
+            },
+            _ => return Err(Error::Invalid),
+        }
+        if last != 0 { break; }
+    }
+    bits.align()?;
+    if bits.pos / 8 != bits.data.len() { return Err(Error::Invalid); }
+    if out.len() != expected { return Err(Error::Size); }
+    let checksum = u32::from_be_bytes([input[end], input[end + 1], input[end + 2], input[end + 3]]);
+    if adler(&out) != checksum { return Err(Error::Checksum); }
+    Ok(out)
+}

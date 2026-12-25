@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as default_tactic
+from native.List use get_elem?-eq-get_or, get_or-eq_default
+
+from Rattle.png.crate.needs use png-at-returns-goal
+
+pub png-at-returns {𝓁} : png-at-returns-goal {𝓁}
+png-at-returns it = grind (get_elem?-eq-get_or it.args.row.now 0 {n = it.args.i}, get_or-eq_default)
