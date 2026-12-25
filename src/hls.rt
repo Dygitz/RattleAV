@@ -43,7 +43,7 @@ fn word(w: &mut Walker, body: Span, at: u64) -> Result<u32, Error> {
 // Require one validated SPS and one PPS with id 0, plus four-byte NAL sizes.
 #[unconfined]
 #[never_panics]
-fn config(w: &mut Walker, avcc: Span) -> Result<(), Error> {
+pub(crate) fn config(w: &mut Walker, avcc: Span) -> Result<(), Error> {
     avc::read(w, avcc).map_err(|e| match e {
         avc::Error::Io => Error::Io,
         avc::Error::Unsupported => Error::Unsupported,
@@ -155,7 +155,7 @@ fn synchronized(video: u64, vr: u32, audio: u64, ar: u32) -> Result<(), Error>
 // first three Exp-Golomb fields. The rest of each slice stays opaque.
 #[unconfined]
 #[never_panics]
-fn picture(w: &mut Walker, sample: Span, first: bool) -> Result<(), Error> {
+pub(crate) fn picture(w: &mut Walker, sample: Span, first: bool) -> Result<(), Error> {
     let mut at = 0u64;
     if sample.end < sample.start { return Err(Error::Range); }
     let len = sample.end - sample.start;

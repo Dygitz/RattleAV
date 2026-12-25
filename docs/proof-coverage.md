@@ -142,6 +142,14 @@ of the movie and bounds the complete output length. The [writer tests](../tests/
 walk the emitted tables independently and compare each addressed sample
 with its source. They also reopen ordinary and wide offsets with ffprobe.
 
+## Editing an AVC track
+
+The [edit planner](../src/edit.rt) checks exact time conversion, containment
+of each selected sample, contiguous rebased timestamps and upward rounding
+to the movie clock. [Trim tests](../tests/test_trim.py) compare the selected
+packet sequence and decoded frames. [Trim limits](trim.md) describe the
+slice prefix checks and the assumption of valid compressed pictures.
+
 ## Stream copy and sample order
 
 The [round-trip theorem](../tests/writer/specs/Lib.antt) proves that reading

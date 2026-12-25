@@ -7,7 +7,7 @@ use std::io::{Seek, SeekFrom, Write};
 
 const FTYP: &[u8; 32] = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41";
 const FIRST: u64 = 32 + 16; // ftyp followed by the 16-byte extended mdat header
-const MAX_SAMPLES: usize = 4_194_304;
+pub(crate) const MAX_SAMPLES: usize = 4_194_304;
 const MAX_MOVIE: usize = 134_217_728;
 
 #[derive(Debug, Drop)]
@@ -30,7 +30,7 @@ fn track_error(e: Error, number: u32) -> Error {
 }
 
 #[total]
-fn box_error(e: boxes::Error) -> Error {
+pub(crate) fn box_error(e: boxes::Error) -> Error {
     match e {
         boxes::Error::Io => Error::Io,
         _ => Error::Malformed,
@@ -38,7 +38,7 @@ fn box_error(e: boxes::Error) -> Error {
 }
 
 #[total]
-fn packet_error(e: packets::Error) -> Error {
+pub(crate) fn packet_error(e: packets::Error) -> Error {
     match e {
         packets::Error::Io | packets::Error::Index(index::Error::Io) => Error::Io,
         packets::Error::Unsupported | packets::Error::Overflow |
@@ -49,7 +49,7 @@ fn packet_error(e: packets::Error) -> Error {
 }
 
 #[total]
-fn header_error(e: movie::Error) -> Error {
+pub(crate) fn header_error(e: movie::Error) -> Error {
     match e {
         movie::Error::Box(b) => box_error(b),
         movie::Error::Fragmented | movie::Error::UnsupportedHandler |
@@ -60,7 +60,7 @@ fn header_error(e: movie::Error) -> Error {
 
 #[unconfined]
 #[never_panics]
-fn required(w: &mut Walker, parent: Span, tag: u32) -> Result<Span, Error> {
+pub(crate) fn required(w: &mut Walker, parent: Span, tag: u32) -> Result<Span, Error> {
     w.child(parent, tag).map_err(box_error)?.ok_or(Error::Malformed)
 }
 
@@ -135,9 +135,14 @@ pub struct Plan {
     moov: Vec<u8>,
 }
 
+#[total]
+pub(crate) fn empty() -> Plan {
+    Plan { samples: Vec::new(), end: FIRST, moov: Vec::new() }
+}
+
 /// Append the placement used by the composition theorem, preserving every prior entry.
 #[never_panics]
-fn push_sample(plan: &mut Plan, source: u64, size: u32) -> Result<(), Error>
+pub(crate) fn push_sample(plan: &mut Plan, source: u64, size: u32) -> Result<(), Error>
     ensures {
         result ≡ Ok tt →
         (p : _) × (plan.new.samples ≡ plan.old.samples ++ [ p ])
@@ -258,7 +263,7 @@ fn optional(w: &mut Walker, out: &mut Vec<u8>, parent: Span, tag: u32) -> Result
 
 #[unconfined]
 #[never_panics]
-fn reject(w: &mut Walker, parent: Span, tag: u32) -> Result<(), Error> {
+pub(crate) fn reject(w: &mut Walker, parent: Span, tag: u32) -> Result<(), Error> {
     if w.child(parent, tag).map_err(box_error)?.is_some() { return Err(Error::Unsupported); }
     Ok(())
 }
@@ -329,24 +334,76 @@ fn tables(out: &mut Vec<u8>, samples: &[Placement], wide: bool) -> Result<(), Er
     finish(out, positions)
 }
 
+/// Durations and one-based sync indices for a newly assembled track.
+#[derive(Drop)]
+pub(crate) struct Timeline {
+    pub deltas: Vec<u32>,
+    pub sync: Vec<u32>,
+    pub ticks: u64,
+}
+
+#[never_panics]
+fn rewritten(out: &mut Vec<u8>, time: &Timeline, count: usize) -> Result<(), Error> {
+    if count == 0 || count > MAX_SAMPLES || count != time.deltas.len()
+        || time.sync.len() > count || time.sync.first() != Some(&1) {
+        return Err(Error::Malformed);
+    }
+    // One timing entry per sample also represents variable frame durations.
+    let stts = begin(out, 0x73747473)?;
+    word(out, 0)?;
+    word(out, count as u32)?;
+    for delta in &time.deltas {
+        word(out, 1)?;
+        word(out, *delta)?;
+    }
+    finish(out, stts)?;
+    let stss = begin(out, 0x73747373)?;
+    word(out, 0)?;
+    word(out, time.sync.len() as u32)?;
+    for number in &time.sync { word(out, *number)?; }
+    finish(out, stss)
+}
+
+#[unconfined]
+#[never_panics]
+pub(crate) fn edited(w: &mut Walker, moov: Span, track: &movie::Track,
+                     plan: &mut Plan, time: &Timeline, length: u64) -> Result<(), Error> {
+    if time.ticks == u64::MAX { return Err(Error::Unsupported); }
+    let root = begin(&mut plan.moov, boxes::MOOV)?;
+    duration(w, &mut plan.moov, moov, 0x6d766864, length)?;
+    let wide = plan.end > u32::MAX as u64;
+    track_boxes(w, &mut plan.moov, track, &plan.samples, wide, Some((time, length)))?;
+    finish(&mut plan.moov, root)?;
+    media_size(plan.end, plan.moov.len())?;
+    Ok(())
+}
+
 #[unconfined]
 #[never_panics]
 fn track_boxes(w: &mut Walker, out: &mut Vec<u8>, track: &movie::Track,
-               samples: &[Placement], wide: bool) -> Result<(), Error> {
+               samples: &[Placement], wide: bool, edit: Option<(&Timeline, u64)>) -> Result<(), Error> {
     let minf = required(w, track.mdia, 0x6d696e66)?;
     let stbl = required(w, minf, 0x7374626c)?;
     reject(w, track.trak, 0x74726566)?; // tref
     reject(w, stbl, 0x7361696f)?; // saio
     reject(w, stbl, 0x7361697a)?; // saiz
     let t = begin(out, 0x7472616b)?;
-    keep(w, out, track.trak, 0x746b6864)?; // tkhd
-    if let Some(edits) = w.child(track.trak, 0x65647473).map_err(box_error)? {
-        let e = begin(out, 0x65647473)?;
-        keep(w, out, edits, 0x656c7374)?; // elst
-        finish(out, e)?;
+    if let Some((_, length)) = edit {
+        duration(w, out, track.trak, 0x746b6864, length)?;
+    } else {
+        keep(w, out, track.trak, 0x746b6864)?; // tkhd
+        if let Some(edits) = w.child(track.trak, 0x65647473).map_err(box_error)? {
+            let e = begin(out, 0x65647473)?;
+            keep(w, out, edits, 0x656c7374)?; // elst
+            finish(out, e)?;
+        }
     }
     let m = begin(out, 0x6d646961)?;
-    keep(w, out, track.mdia, 0x6d646864)?; // mdhd
+    if let Some((time, _)) = edit {
+        duration(w, out, track.mdia, 0x6d646864, time.ticks)?;
+    } else {
+        keep(w, out, track.mdia, 0x6d646864)?; // mdhd
+    }
     keep(w, out, track.mdia, 0x68646c72)?; // hdlr
     let info = begin(out, 0x6d696e66)?;
     let video = track.handler == movie::VIDE;
@@ -365,13 +422,19 @@ fn track_boxes(w: &mut Walker, out: &mut Vec<u8>, track: &movie::Track,
     finish(out, d)?;
     let table = begin(out, 0x7374626c)?;
     keep(w, out, stbl, 0x73747364)?; // stsd
-    keep(w, out, stbl, 0x73747473)?; // stts
-    optional(w, out, stbl, 0x73747373)?; // stss
-    optional(w, out, stbl, 0x63747473)?; // ctts
+    if let Some((time, _)) = edit {
+        rewritten(out, time, samples.len())?;
+    } else {
+        keep(w, out, stbl, 0x73747473)?; // stts
+        optional(w, out, stbl, 0x73747373)?; // stss
+        optional(w, out, stbl, 0x63747473)?; // ctts
+    }
     tables(out, samples, wide)?;
-    optional(w, out, stbl, 0x73647470)?; // sdtp
-    group(w, out, stbl, 0x73677064)?; // sgpd
-    group(w, out, stbl, 0x73626770)?; // sbgp
+    if edit.is_none() {
+        optional(w, out, stbl, 0x73647470)?; // sdtp
+        group(w, out, stbl, 0x73677064)?; // sgpd
+        group(w, out, stbl, 0x73626770)?; // sbgp
+    }
     finish(out, table)?;
     finish(out, info)?;
     finish(out, m)?;
@@ -475,7 +538,7 @@ pub fn plan_mapped(w: &mut Walker, force_wide: bool, indices: &[u32]) -> Result<
 {
     let moov = w.movie().map_err(box_error)?;
     let movie = movie::read(w).map_err(|e| diagnose(w, moov, e))?;
-    let mut plan = Plan { samples: Vec::new(), end: FIRST, moov: Vec::new() };
+    let mut plan = empty();
     let mut tracks = Vec::new();
     let count = movie.tracks.len();
     if count > u32::MAX as usize { return Err(Error::Unsupported); }
@@ -510,7 +573,7 @@ pub fn plan_mapped(w: &mut Walker, force_wide: bool, indices: &[u32]) -> Result<
             return Err(Error::Malformed);
         }
         let samples = &plan.samples[part.first..part.end];
-        track_boxes(w, &mut plan.moov, &part.track, samples, wide)
+        track_boxes(w, &mut plan.moov, &part.track, samples, wide, None)
             .map_err(|e| track_error(e, part.number))?;
     }
     finish(&mut plan.moov, root)?;

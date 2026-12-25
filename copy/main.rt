@@ -11,6 +11,7 @@ mod webm;
 mod index;
 mod packets;
 mod writer;
+mod edit;
 mod layout;
 mod wav;
 mod flac;
@@ -30,6 +31,8 @@ use std::os::unix::fs::OpenOptionsExt;
 const HELP: &str = "Usage: rattleav -i INPUT [-map 0:N ...] -c copy OUTPUT\n\
 Copy H.264 and AAC-LC tracks between local MP4 files.\n\
 Repeat -map 0:N to select zero-based stream indices in output order. All tracks by default.\n\
+Usage: rattleav -i INPUT -ss START -to END -c copy OUTPUT\n\
+Trim one AVC track at exact decimal seconds from an IDR to a sample boundary.\n\
 Usage: rattleav -i INPUT -c pcm_s16le OUTPUT\n\
 Decode 16-bit mono or stereo FLAC with constant or verbatim subframes to WAV.\n\
 Usage: rattleav -i INPUT -c copy -f hls DIRECTORY\n\
@@ -56,7 +59,7 @@ enum Error {
 }
 
 #[derive(Drop)]
-enum Mode { Copy(Vec<u32>), Pcm, Hls }
+enum Mode { Copy(Vec<u32>), Trim(u64, u64), Pcm, Hls }
 
 #[derive(Drop)]
 struct Arguments {
@@ -85,6 +88,35 @@ fn selector(raw: &str) -> Result<u32, Error> {
     digits.parse::<u32>().map_err(|_| Error::Usage(message))
 }
 
+// Nonnegative decimal seconds with up to six fractional digits.
+fn micros(raw: &str) -> Result<u64, Error> {
+    let message = "expected decimal seconds with up to six fractional digits";
+    let mut value = 0u64;
+    let mut point = false;
+    let mut places = 0u32;
+    let mut digit = false;
+    for &b in raw.as_bytes() {
+        if b == b'.' && !point && digit {
+            point = true;
+            continue;
+        }
+        if b < b'0' || b > b'9' { return Err(Error::Usage(message)); }
+        digit = true;
+        if point {
+            if places >= 6 { return Err(Error::Usage(message)); }
+            places += 1;
+        }
+        let n = value.checked_mul(10).ok_or(Error::Usage(message))?;
+        value = n.checked_add((b - b'0') as u64).ok_or(Error::Usage(message))?;
+    }
+    if !digit || (point && places == 0) { return Err(Error::Usage(message)); }
+    while places < 6 {
+        value = value.checked_mul(10).ok_or(Error::Usage(message))?;
+        places += 1;
+    }
+    Ok(value)
+}
+
 #[unconfined]
 fn options() -> Result<Option<Arguments>, Error> {
     let mut args = std::env::try_args().map_err(|_| Error::Usage("arguments must be UTF-8"))?;
@@ -99,6 +131,23 @@ fn options() -> Result<Option<Arguments>, Error> {
     let input = args.next().ok_or(Error::Usage("missing input"))?;
     let mut indices = Vec::new();
     let mut flag = args.next().ok_or(Error::Usage("missing -c CODEC"))?;
+    if flag == "-ss" {
+        let start = micros(args.next().ok_or(Error::Usage("missing start"))?.as_str())?;
+        if args.next().ok_or(Error::Usage("missing -to"))? != "-to" {
+            return Err(Error::Usage("expected -to END"));
+        }
+        let end = micros(args.next().ok_or(Error::Usage("missing end"))?.as_str())?;
+        if start >= end { return Err(Error::Usage("start must precede end")); }
+        if args.next().ok_or(Error::Usage("missing -c"))? != "-c" ||
+           args.next().ok_or(Error::Usage("missing codec"))? != "copy" {
+            return Err(Error::Usage("trim requires -c copy"));
+        }
+        let output = args.next().ok_or(Error::Usage("missing output"))?;
+        if args.next().is_some() { return Err(Error::Usage("unexpected argument after trim output")); }
+        local(input.as_str())?;
+        local(output.as_str())?;
+        return Ok(Some(Arguments { input, output, mode: Mode::Trim(start, end) }));
+    }
     while flag == "-map" {
         let raw = args.next().ok_or(Error::Usage("missing stream selector"))?;
         indices.push(selector(raw.as_str())?);
@@ -210,8 +259,15 @@ fn run(input: &str, output: &str, mode: Mode) -> Result<(), Error> {
     if let Mode::Pcm = mode { return convert_flac(file, meta.len(), output); }
     let mut walker = Walker::new(file).map_err(|_| Error::Io("cannot determine input size"))?;
     if let Mode::Hls = mode { return package::run(&mut walker, output); }
-    let Mode::Copy(indices) = mode else { return Err(Error::Usage("expected stream copy")); };
-    let plan = writer::plan_mapped(&mut walker, false, &indices).map_err(Error::Writer)?;
+    let plan = match mode {
+        Mode::Copy(indices) => writer::plan_mapped(&mut walker, false, &indices).map_err(Error::Writer)?,
+        Mode::Trim(from, to) => edit::trim(&mut walker, from, to).map_err(|e| match e {
+            writer::Error::Unsupported => Error::Unsupported(
+                "trim needs one non-reordered AVC track, a sync IDR start and an exact sample end"),
+            _ => Error::Writer(e),
+        })?,
+        _ => return Err(Error::Usage("expected stream copy")),
+    };
     let mut staged = stage(output)?;
     writer::write(&mut walker, &plan, &mut staged).map_err(Error::Writer)?;
     publish(&staged, output)
