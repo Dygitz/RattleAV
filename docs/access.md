@@ -42,10 +42,10 @@ units remain valid. The caller can drop each unit before requesting another.
   1–120 macroblock columns and 1–68 rows, up to 1920 × 1088 coded pixels.
   The reader retains the level and consumes optional VUI syntax. It does
   not certify level compliance or interpret color or timing metadata in VUI.
-- Picture order count type 2, one reference, 4–16 frame-number bits, no
+- Picture order count type 2, at most one reference, 4–16 frame-number bits, no
   frame-number gaps. Each sync sample must be an IDR I picture with frame
   number zero. P pictures must follow an IDR and increment the preceding
-  frame number modulo its signaled range. Every picture is a reference.
+  frame number modulo its signaled range. All slices require nonzero reference priority. An SPS declaring zero reference pictures allows IDR pictures only.
   Both IDR marking flags are zero. No adaptive reference marking or list
   modification is supported.
 - CAVLC, one slice group, one active reference per list, no weighting,

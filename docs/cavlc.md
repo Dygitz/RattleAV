@@ -19,7 +19,7 @@ advances the cursor. Pass the result to the [inverse transforms](transform.md).
 For the first two rows, derive `nc` from neighboring nonzero counts under
 the slice's availability rules. When both neighbors are available use
 their average rounded up. Use the available count for a single neighbor
-and zero for neither. The caller also handles coded block patterns,
+and zero for neither. The [picture decoder](picture.md) handles coded block patterns,
 implicit zero blocks, scan conversion, inverse scaling and prediction.
 
 ## Limits and syntax

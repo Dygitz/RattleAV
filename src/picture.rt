@@ -1,0 +1,372 @@
+//! Reconstruct progressive AVC pictures in macroblock raster order.
+use crate::{access, cavlc, deblock, predict, transform};
+use crate::avc::{Bits, Error};
+
+#[derive(Drop)]
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub y: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+}
+
+// Counts and prediction modes are indexed in raster order, even though
+// the luma bitstream visits the four quadrants of an 8x8 block together.
+#[derive(Clone, Copy)]
+pub(crate) struct Info {
+    pub slice: usize,
+    pub nz: [u8; 16],
+    cb: [u8; 4],
+    cr: [u8; 4],
+    modes: [u8; 16],
+    pub qp: u8,
+    pub qc: u8,
+    pub disable: u32,
+    pub alpha: i32,
+    pub beta: i32,
+}
+
+#[derive(Clone, Copy)]
+struct Edges {
+    left: bool,
+    top: bool,
+    corner: bool,
+    right: bool,
+}
+
+#[total]
+fn edges(n: usize, start: usize, cols: usize) -> Result<Edges, Error>
+    ensures {
+        (e : _) → result ≡ Ok e →
+        (e.left ≡ true → start < n) × (e.top ≡ true → start + cols ≤ n)
+        × (e.corner ≡ true → start + cols < n)
+        × (e.right ≡ true → (start + cols ≤ n + 1) × (n % cols + 1 < cols))
+    }
+{
+    if cols == 0 || start > n { return Err(Error::Malformed); }
+    let local = n - start;
+    let x = n % cols;
+    Ok(Edges {
+        left: x != 0 && local != 0,
+        top: local >= cols,
+        corner: x != 0 && local > cols,
+        right: x + 1 < cols && local >= cols - 1,
+    })
+}
+
+#[total]
+fn order(i: usize) -> Result<usize, Error>
+    ensures { (p : _) → result ≡ Ok p → p < 16 }
+{
+    if i >= 16 { return Err(Error::Malformed); }
+    // This permutation is its own inverse.
+    Ok((i % 2) + ((i / 2) % 2) * 4 + ((i / 4) % 2) * 2 + (i / 8) * 8)
+}
+
+#[never_panics]
+fn field(m: &Info, plane: u8, p: usize) -> Result<u8, Error> {
+    let value = match plane {
+        0 => m.nz.get(p),
+        1 => m.cb.get(p),
+        2 => m.cr.get(p),
+        _ => m.modes.get(p),
+    };
+    Ok(*value.ok_or(Error::Malformed)?)
+}
+
+// For CAVLC a single available neighbor supplies its count. Prediction
+// instead defaults to DC if either neighbor is unavailable.
+#[never_panics]
+fn context(done: &[Info], m: &Info, cols: usize, p: usize, plane: u8) -> Result<u8, Error> {
+    let n = done.len();
+    let e = edges(n, m.slice, cols)?;
+    let size = if plane == 1 || plane == 2 { 2usize } else { 4 };
+    if p >= 16 { return Err(Error::Malformed); }
+    let a = if p % size != 0 {
+        Some(field(m, plane, p - 1)?)
+    } else if e.left && n > 0 {
+        Some(field(&done[n - 1], plane, p + size - 1)?)
+    } else { None };
+    let b = if p >= size {
+        Some(field(m, plane, p - size)?)
+    } else if e.top && n >= cols && cols > 0 {
+        Some(field(&done[n - cols], plane, p + size * (size - 1))?)
+    } else { None };
+    Ok(match (a, b) {
+        (Some(x), Some(y)) => {
+            if plane == 3 { x.min(y) } else { ((x as u16 + y as u16 + 1) / 2) as u8 }
+        }
+        _ if plane == 3 => 2,
+        (Some(x), _) | (_, Some(x)) => x,
+        _ => 0,
+    })
+}
+
+#[never_panics]
+fn modes(bits: &mut Bits, done: &[Info], m: &mut Info, cols: usize) -> Result<(), Error> {
+    for i in 0..16 {
+        let p = order(i)?;
+        let guess = context(done, m, cols, p, 3)?;
+        if guess > 8 { return Err(Error::Malformed); }
+        m.modes[p] = if bits.bit()? { guess } else {
+            let rem = bits.bits(3)?;
+            if rem > 7 { return Err(Error::Malformed); }
+            if rem >= guess as u32 { rem as u8 + 1 } else { rem as u8 }
+        };
+    }
+    Ok(())
+}
+
+#[total]
+fn pattern(code: u32) -> Result<u8, Error> {
+    let intra = [47u8,31,15,0,23,27,29,30,7,11,13,14,39,43,45,46,16,3,5,10,12,19,21,26,
+                 28,35,37,42,44,1,2,4,8,17,18,20,24,6,9,22,25,32,33,34,36,40,38,41];
+    if code >= 48 { return Err(Error::Malformed); }
+    Ok(intra[code as usize])
+}
+
+#[total]
+fn next_qp(qp: u8, code: u32) -> Result<u8, Error>
+    ensures { (q : _) → result ≡ Ok q → (q < 52) × (code ≤ 52) × (¬ (code ≡ 51)) }
+{
+    if qp > 51 || code == 51 || code > 52 { return Err(Error::Malformed); }
+    let d = if code % 2 == 0 { 52 - code / 2 } else { (code + 1) / 2 };
+    Ok(((qp as u32 + d) % 52) as u8)
+}
+
+#[total]
+fn address(stride: usize, x: usize, y: usize, len: usize, count: usize) -> Result<usize, Error>
+    ensures {
+        (i : _) → result ≡ Ok i →
+        (i ≡ y * stride + x) × (x + count ≤ stride) × (i + count ≤ len)
+    }
+{
+    if x > stride || count > stride - x { return Err(Error::Malformed); }
+    let i = y.checked_mul(stride).and_then(|p| p.checked_add(x)).ok_or(Error::Malformed)?;
+    if i > len || count > len - i { return Err(Error::Malformed); }
+    Ok(i)
+}
+
+#[never_panics]
+fn pcm(bits: &mut Bits, dst: &mut [u8], stride: usize, x: usize, y: usize, size: usize)
+    -> Result<(), Error>
+{
+    if size > 16 || y > 1088 { return Err(Error::Malformed); }
+    for i in 0..size {
+        let p = address(stride, x, y+i, dst.len(), size)?;
+        for j in 0..size {
+            let v = bits.bits(8)?;
+            if v > 255 { return Err(Error::Malformed); }
+            dst[p+j] = v as u8;
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn range(_: transform::Error) -> Error { Error::Malformed }
+
+#[never_panics]
+fn correct(dst: &mut [u8], stride: usize, x: usize, y: usize, qp: u8,
+           dc: Option<i16>, levels: &[i32; 16]) -> Result<(), Error> {
+    if y > 1088 { return Err(Error::Malformed); }
+    let delta = transform::residual(levels, qp, dc).map_err(range)?;
+    let mut pred = [0u8; 16];
+    for i in 0..4 {
+        let p = address(stride, x, y+i, dst.len(), 4)?;
+        pred[4*i..4*i+4].copy_from_slice(&dst[p..p+4]);
+    }
+    let pixels = transform::reconstruct(&pred, &delta);
+    for i in 0..4 {
+        let p = address(stride, x, y+i, dst.len(), 4)?;
+        dst[p..p+4].copy_from_slice(&pixels[4*i..4*i+4]);
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn luma(bits: &mut Bits, end: usize, f: &mut Frame, done: &[Info], m: &mut Info,
+        x: usize, y: usize, kind: u32, cbp: u8) -> Result<(), Error> {
+    let cols = f.width / 16;
+    if x > 1920 || y > 1088 { return Err(Error::Malformed); }
+    let e = edges(done.len(), m.slice, cols)?;
+    let mut dc = [0i16; 16];
+    if kind != 0 {
+        predict::fill(&mut f.y, f.width, x, y, 16, ((kind - 1) % 4) as u8,
+                      e.left, e.top, e.corner, e.right)?;
+        let nc = context(done, m, cols, 0, 0)?;
+        let block = cavlc::read(bits, end, 16, nc)?;
+        dc = transform::luma_dc(&block.levels, m.qp).map_err(range)?;
+    }
+    for i in 0..16 {
+        let p = order(i)?;
+        let a = p % 4;
+        let b = p / 4;
+        let px = x + a*4;
+        let py = y + b*4;
+        if kind == 0 {
+            let corner = if b == 0 { if a == 0 { e.corner } else { e.top } }
+                         else { a > 0 || e.left };
+            let right = if b == 0 { if a == 3 { e.right } else { e.top } }
+                        else { a < 3 && order(p-3)? < i };
+            predict::fill(&mut f.y, f.width, px, py, 4, m.modes[p],
+                          a > 0 || e.left, b > 0 || e.top, corner, right)?;
+        }
+        let separate = if kind == 0 { None } else { Some(dc[p]) };
+        if cbp & (1u8 << (i/4)) != 0 {
+            let nc = context(done, m, cols, p, 0)?;
+            let block = cavlc::read(bits, end, if kind == 0 { 16 } else { 15 }, nc)?;
+            m.nz[p] = block.count;
+            correct(&mut f.y, f.width, px, py, m.qp, separate, &block.levels)?;
+        } else if dc[p] != 0 {
+            correct(&mut f.y, f.width, px, py, m.qp, separate, &[0; 16])?;
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn chroma(bits: &mut Bits, end: usize, f: &mut Frame, done: &[Info], m: &mut Info,
+          x: usize, y: usize, mode: u8, coded: u8) -> Result<(), Error> {
+    let stride = f.width / 2;
+    let cols = f.width / 16;
+    let e = edges(done.len(), m.slice, cols)?;
+    if x > 960 || y > 544 { return Err(Error::Malformed); }
+    predict::fill(&mut f.cb, stride, x, y, 8, mode, e.left, e.top, e.corner, e.right)?;
+    predict::fill(&mut f.cr, stride, x, y, 8, mode, e.left, e.top, e.corner, e.right)?;
+    if coded == 0 { return Ok(()); }
+    let cb = cavlc::read(bits, end, 4, 0)?;
+    let cr = cavlc::read(bits, end, 4, 0)?;
+    for plane in 1..3 {
+        let levels = if plane == 1 { &cb.levels } else { &cr.levels };
+        let dc = transform::chroma_dc(levels, m.qc).map_err(range)?;
+        let dst = if plane == 1 { &mut f.cb } else { &mut f.cr };
+        for p in 0..4 {
+            let px = x + 4*(p%2);
+            let py = y + 4*(p/2);
+            if coded == 2 {
+                let nc = context(done, m, cols, p, plane)?;
+                let block = cavlc::read(bits, end, 15, nc)?;
+                if plane == 1 { m.cb[p] = block.count; } else { m.cr[p] = block.count; }
+                correct(dst, stride, px, py, m.qc, Some(dc[p]), &block.levels)?;
+            } else if dc[p] != 0 {
+                correct(dst, stride, px, py, m.qc, Some(dc[p]), &[0; 16])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn macroblock(bits: &mut Bits, s: &access::Slice, f: &mut Frame, done: &[Info],
+              qp: &mut u8, offset: i8) -> Result<Info, Error> {
+    let cols = f.width / 16;
+    if cols == 0 || cols > 120 || done.len() >= 8160 { return Err(Error::Malformed); }
+    let x = (done.len() % cols) * 16;
+    let y = (done.len() / cols) * 16;
+    let mut m = Info {
+        slice: s.first_mb as usize, nz: [0; 16], cb: [0; 4], cr: [0; 4], modes: [2; 16],
+        qp: 0, qc: 0, disable: s.disable_filter, alpha: s.alpha_div2, beta: s.beta_div2,
+    };
+    let kind = bits.ue()?;
+    if kind > 25 { return Err(Error::Malformed); }
+    if kind == 25 {
+        m.qc = transform::chroma_qp(0, offset).map_err(range)?;
+        while bits.pos % 8 != 0 {
+            if bits.bit()? { return Err(Error::Malformed); }
+        }
+        pcm(bits, &mut f.y, f.width, x, y, 16)?;
+        pcm(bits, &mut f.cb, f.width/2, x/2, y/2, 8)?;
+        pcm(bits, &mut f.cr, f.width/2, x/2, y/2, 8)?;
+        m.nz = [16; 16];
+        m.cb = [16; 4];
+        m.cr = [16; 4];
+        return Ok(m);
+    }
+    if kind == 0 { modes(bits, done, &mut m, cols)?; }
+    let mode = bits.ue()?;
+    if mode > 3 { return Err(Error::Malformed); }
+    let cbp = if kind == 0 { pattern(bits.ue()?)? } else {
+        (if kind > 12 { 15 } else { 0 }) + 16 * (((kind - 1) / 4) % 3) as u8
+    };
+    if kind != 0 || cbp != 0 { *qp = next_qp(*qp, bits.ue()?)?; }
+    m.qp = *qp;
+    m.qc = transform::chroma_qp(*qp, offset).map_err(range)?;
+    luma(bits, s.end_bit, f, done, &mut m, x, y, kind, cbp)?;
+    chroma(bits, s.end_bit, f, done, &mut m, x/2, y/2, mode as u8, cbp/16)?;
+    Ok(m)
+}
+
+#[total]
+fn coverage(start: usize, limit: usize, count: usize, done: usize) -> Result<(), Error>
+    ensures { result ≡ Ok tt → (done ≡ start) × (start < limit) × (limit ≤ count) }
+{
+    if start != done || start >= limit || limit > count { return Err(Error::Malformed); }
+    Ok(())
+}
+
+/// Decode every slice in the unit. A failure never exposes a partial picture.
+#[never_panics]
+pub fn decode(unit: &access::Unit) -> Result<Frame, Error> {
+    let c = unit.config;
+    let width = c.coded_width as usize;
+    let height = c.coded_height as usize;
+    if width == 0 || height == 0 || width > 1920 || height > 1088 ||
+       width % 16 != 0 || height % 16 != 0 || c.chroma_offset < -12 || c.chroma_offset > 12 {
+        return Err(Error::Unsupported);
+    }
+    if !unit.packet.sync { return Err(Error::Unsupported); }
+    let area = width * height;
+    let mut f = Frame { width, height, y: vec![0; area], cb: vec![0; area/4], cr: vec![0; area/4] };
+    let count = area / 256;
+    let mut done = Vec::with_capacity(count);
+    let slices = &unit.slices;
+    for i in 0..slices.len() {
+        let s = &slices[i];
+        if s.idr_pic_id.is_none() || s.qp > 51 { return Err(Error::Malformed); }
+        let limit = if i+1 < slices.len() { slices[i+1].first_mb as usize } else { count };
+        coverage(s.first_mb as usize, limit, count, done.len())?;
+        let mut bits = Bits { bytes: &s.rbsp, pos: s.start_bit };
+        let mut qp = s.qp;
+        for _ in done.len()..limit {
+            if bits.pos >= s.end_bit { return Err(Error::Malformed); }
+            let m = macroblock(&mut bits, s, &mut f, &done, &mut qp, c.chroma_offset as i8)?;
+            done.push(m);
+        }
+        if bits.pos != s.end_bit || done.len() != limit { return Err(Error::Malformed); }
+    }
+    if done.len() != count { return Err(Error::Malformed); }
+    deblock::filter(&mut f, &done)?;
+    Ok(f)
+}
+
+#[never_panics]
+fn crop(out: &mut Vec<u8>, data: &[u8], stride: usize, left: usize, top: usize,
+        width: usize, height: usize) -> Result<(), Error> {
+    if height > 1088 || top > 1088 { return Err(Error::Malformed); }
+    for y in 0..height {
+        let p = address(stride, left, top+y, data.len(), width)?;
+        out.extend_from_slice(&data[p..p+width]);
+    }
+    Ok(())
+}
+
+/// Copy only the visible rectangle, with tightly packed Y, Cb and Cr planes.
+#[never_panics]
+pub fn visible(f: &Frame, c: access::Config) -> Result<Vec<u8>, Error> {
+    let w = c.width as usize;
+    let h = c.height as usize;
+    let x = c.left as usize;
+    let y = c.top as usize;
+    if x > 1920 || y > 1088 || w == 0 || h == 0 || w > 1920 || h > 1088 ||
+       (x | y | w | h) & 1 != 0 || f.width != c.coded_width as usize ||
+       f.height != c.coded_height as usize || x+w > f.width || y+h > f.height {
+        return Err(Error::Malformed);
+    }
+    let mut out = Vec::with_capacity(w*h*3/2);
+    crop(&mut out, &f.y, f.width, x, y, w, h)?;
+    crop(&mut out, &f.cb, f.width/2, x/2, y/2, w/2, h/2)?;
+    crop(&mut out, &f.cr, f.width/2, x/2, y/2, w/2, h/2)?;
+    Ok(out)
+}

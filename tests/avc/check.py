@@ -31,7 +31,7 @@ def pack(bits):
 
 
 def sequence(profile=66, flags=0, *, columns=10, rows=6, fields=False, crop=None,
-             chroma=1, depth=0, scaling=False, poc=0, vui="0", stop="1", ident=0):
+             chroma=1, depth=0, scaling=False, poc=0, vui="0", stop="1", ident=0, refs=1):
     bits = ue(ident)
     if profile == 100:
         bits += ue(chroma) + ue(depth) + ue(depth) + "0"
@@ -45,7 +45,7 @@ def sequence(profile=66, flags=0, *, columns=10, rows=6, fields=False, crop=None
         bits += ue(0)
     elif poc == 1:
         bits += "0" + ue(0) * 2 + ue(2) + ue(1) + ue(2)
-    bits += ue(1) + "0" + ue(columns - 1) + ue(rows - 1)
+    bits += ue(refs) + "0" + ue(columns - 1) + ue(rows - 1)
     bits += ("00" if fields else "1") + "1"
     bits += "0" if crop is None else "1" + "".join(map(ue, crop))
     return bytes([0x67, profile, flags, 31]) + escape(pack(bits + vui + stop))

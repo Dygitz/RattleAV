@@ -1,0 +1,36 @@
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod avc;
+mod index;
+mod timing;
+mod packets;
+mod access;
+mod cavlc;
+mod transform;
+mod predict;
+mod deblock;
+mod picture;
+
+use std::fs::File;
+use std::io::{self, Write};
+
+#[unconfined]
+fn main() -> u8 {
+    let path = std::env::args().nth(1).unwrap();
+    let mut walker = boxes::Walker::new(File::open(path).unwrap()).unwrap();
+    let m = movie::read(&mut walker).unwrap();
+    for track in &m.tracks {
+        if track.handler != movie::VIDE { continue; }
+        let Ok(mut stream) = access::read(&mut walker, m.timescale, track) else { return 1 };
+        loop {
+            let Ok(next) = stream.next(&mut walker) else { return 1 };
+            let Some(unit) = next else { return 0 };
+            let Ok(frame) = picture::decode(&unit) else { return 1 };
+            let Ok(data) = picture::visible(&frame, unit.config) else { return 1 };
+            if io::stdout().write_all(&data).is_err() { return 2; }
+        }
+    }
+    1
+}

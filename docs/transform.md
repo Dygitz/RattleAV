@@ -3,8 +3,8 @@
 The [inverse transform module](../src/transform.rt) turns signed
 [CAVLC levels](cavlc.md) into 16 signed corrections. Adding the corrections
 to the predicted samples and clipping produces a block of 8-bit pixels.
-The caller supplies the prediction. Parsing macroblock modes, deriving
-neighbor availability and applying the deblocking filter are separate steps.
+The [picture decoder](picture.md) supplies predictions, derives neighbor
+availability and applies the deblocking filter after reconstruction.
 
 The current implementation covers progressive 8-bit 4:2:0 with the flat
 scaling list, 4×4 transforms and no transform bypass. It follows

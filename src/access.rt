@@ -28,6 +28,7 @@ pub struct Config {
     pub sps: u32,
     pub pps: u32,
     pub frame_bits: u8,
+    pub references: u8,
     pub length_bytes: usize,
     pub coded_width: u32,
     pub coded_height: u32,
@@ -101,8 +102,10 @@ fn settings(track: &movie::Track, h: &[u8; 6], sps: &[u8], pps: &[u8]) -> Result
     let sid = s.ue()?;
     let bits = s.ue()?;
     if sid > 31 || bits > 12 { return Err(Syntax::Malformed); }
-    // POC type 2, one reference picture, no gaps in frame_num.
-    if s.ue()? != 2 || s.ue()? != 1 || s.bit()? { return Err(Syntax::Unsupported); }
+    // POC type 2, at most one reference picture, no gaps in frame_num.
+    if s.ue()? != 2 { return Err(Syntax::Unsupported); }
+    let refs = s.ue()?;
+    if refs > 1 || s.bit()? { return Err(Syntax::Unsupported); }
     let x = s.ue()?;
     let y = s.ue()?;
     if x >= 120 || y >= 68 || !s.bit()? { return Err(Syntax::Unsupported); }
@@ -129,7 +132,8 @@ fn settings(track: &movie::Track, h: &[u8; 6], sps: &[u8], pps: &[u8]) -> Result
     p.trailing()?;
     Ok(Config {
         track: track.id, timescale: track.timescale, profile, level: h[3], sps: sid, pps: pid,
-        frame_bits: bits as u8 + 4, length_bytes: (h[4] & 3) as usize + 1,
+        frame_bits: bits as u8 + 4, references: refs as u8,
+        length_bytes: (h[4] & 3) as usize + 1,
         coded_width: (x + 1) * 16, coded_height: (y + 1) * 16,
         left: left * 2, top: top * 2, width, height, initial_qp, chroma_offset, filter_control,
     })
@@ -211,6 +215,7 @@ fn stop(bytes: &[u8], start: usize) -> Result<usize, Syntax>
 #[never_panics]
 fn slice(c: Config, nal: Nal, rbsp: Vec<u8>) -> Result<Slice, Syntax> {
     let idr = nal.header & 31 == 5;
+    if !idr && c.references == 0 { return Err(Syntax::Unsupported); }
     if nal.header & 0x60 == 0 { return Err(Syntax::Unsupported); }
     let mut b = Bits { bytes: &rbsp, pos: 0 };
     let first_mb = b.ue()?;
