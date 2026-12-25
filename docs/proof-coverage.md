@@ -191,6 +191,16 @@ coefficient order and termination. [Direct matrix calculations](../tests/residua
 check coded coefficients at each QP. Whole-picture agreement with RattleAV
 and FFmpeg is tested.
 
+## H.264 sequence encoding
+
+The [timed encoder](timed.md) checks exact timestamp advancement, bounded
+motion displacements, vector coding limits, clamped sample coordinates,
+plane offsets and squared differences. [Sequence tests](../tests/timed/check.py)
+check deterministic costs at ties, rejected input retries, reference
+replacement, frame-number wrap and independent decodes from every IDR.
+Mode optimality and agreement of the complete bitstreams with both
+decoders remain test claims.
+
 ## Contract map
 
 Read each `ensures` in the linked source with its function signature.

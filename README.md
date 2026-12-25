@@ -224,6 +224,12 @@ residuals for Intra16×16 pictures at QP 12–48. It returns the reconstructed
 planes alongside the bitstream. See the [rate and distortion results](docs/residual.md#rate-and-distortion)
 for seven settings on the same inputs.
 
+The [timed encoder](docs/timed.md) accepts successive 16-aligned YUV420
+frames up to 128 × 128. It returns an Annex B packet with separate timing
+metadata for each frame. The library supports forced keyframes and P
+pictures with one reference and bounded motion search. Bitrate control
+and MP4 encoding remain on the [roadmap](ROADMAP.md).
+
 The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
 packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.
 The [crop API](docs/crop.md) selects a zero-copy 4:2:0 view with an even

@@ -17,7 +17,11 @@ or [WebM](docs/webm.md) metadata, [select and copy MP4 tracks](docs/copy.md),
 [extract both tracks on a shared timeline](docs/sync.md) or
 [convert supported FLAC](docs/flac.md).
 The [intra decoder](docs/intra.md) and [encoder](docs/encoder.md) handle
-individual pictures. The [raw video command](docs/filters.md) can crop,
+individual pictures. The [timed encoder](docs/timed.md) builds on
+[quantized IDRs](docs/residual.md) to encode frames up to 128 × 128 as
+Annex B sequences with P pictures and separate timestamps. Rate control remains
+open in [#83](https://github.com/Dygitz/RattleAV/issues/83).
+The [raw video command](docs/filters.md) can crop,
 resize and convert decoded frames to RGB24 with explicit color metadata.
 The [color library](docs/color.md) also supports the reverse conversion.
 See the [proof map](docs/proof-coverage.md) for the

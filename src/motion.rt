@@ -137,14 +137,14 @@ fn mean(x: u8, y: u8) -> u8
 }
 
 #[derive(Clone, Copy)]
-struct Candidate {
-    available: bool,
-    inter: bool,
-    x: i32,
-    y: i32,
+pub(crate) struct Candidate {
+    pub(crate) available: bool,
+    pub(crate) inter: bool,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
 }
 
-const NONE: Candidate = Candidate { available: false, inter: false, x: 0, y: 0 };
+pub(crate) const NONE: Candidate = Candidate { available: false, inter: false, x: 0, y: 0 };
 
 #[total]
 fn cell(x: usize, y: usize) -> Result<usize, Error>
@@ -194,7 +194,7 @@ fn zero_skip(n: Candidate) -> bool {
 }
 
 #[total]
-fn choose(a: Candidate, b: Candidate, c: Candidate, kind: u32, second: bool) -> (i32, i32) {
+pub(crate) fn choose(a: Candidate, b: Candidate, c: Candidate, kind: u32, second: bool) -> (i32, i32) {
     if kind == 5 && (zero_skip(a) || zero_skip(b)) { return (0, 0); }
     let preferred = match (kind, second) {
         (1, false) => b, // upper 16x8

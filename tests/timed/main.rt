@@ -1,0 +1,99 @@
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod avc;
+mod index;
+mod timing;
+mod packets;
+mod access;
+mod cavlc;
+mod transform;
+mod predict;
+mod deblock;
+mod motion;
+mod picture;
+mod encoder;
+mod layout;
+mod intra;
+mod putvlc;
+mod residual;
+mod timed;
+
+use std::io::{self, Write};
+use timed::Encoder;
+
+#[unconfined]
+fn decode(path: &str) {
+    let file = std::fs::File::open(path).unwrap();
+    let mut w = boxes::Walker::new(file).unwrap();
+    let m = movie::read(&mut w).unwrap();
+    let mut stream = access::read(&mut w, m.timescale, &m.tracks[0]).unwrap();
+    let mut decoder = picture::Decoder::new();
+    while let Some(unit) = stream.next(&mut w).unwrap() {
+        let data = decoder.next(&unit).unwrap();
+        io::stdout().write_all(&data).unwrap();
+    }
+}
+
+fn invalid() {
+    for (w, h, qp, gop, scale) in [
+        (0, 16, 48, 1, 1), (32, 15, 48, 1, 1), (144, 16, 48, 1, 1),
+        (16, 16, 11, 1, 1), (16, 16, 49, 1, 1), (16, 16, 48, 0, 1),
+        (16, 16, 48, 1, 0),
+    ] {
+        assert!(Encoder::new(w, h, qp, gop, scale).is_err());
+    }
+    let mut e = Encoder::new(16, 16, 48, 3, 90000).unwrap();
+    let input = [128u8; 384];
+    assert!(e.push(&input, 1, 1, false).is_err());
+    assert!(e.push(&input, 0, 0, false).is_err());
+    assert!(e.push(&input[..383], 0, 1, false).is_err());
+    assert!(e.reconstruction().is_empty());
+    let first = e.push(&input, 0, 3003, false).unwrap();
+    assert!(first.keyframe && first.frame_num == 0);
+    let reference = e.reconstruction().to_vec();
+    assert!(e.push(&input, 3002, 1, true).is_err());
+    assert!(e.push(&input, 3004, 1, true).is_err());
+    assert!(e.push(&input, 3003, 0, true).is_err());
+    assert!(e.push(&[0; 385], 3003, 1, true).is_err());
+    assert!(e.reconstruction() == reference.as_slice());
+    let retry = e.push(&input, 3003, 3003, false).unwrap();
+    assert!(!retry.keyframe && retry.frame_num == 1 && retry.pts == 3003);
+}
+
+#[unconfined]
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let Some(path) = args.next() else { invalid(); return };
+    if path == "--decode" {
+        decode(args.next().unwrap().as_str());
+        return;
+    }
+    let w = args.next().unwrap().parse::<usize>().unwrap();
+    let h = args.next().unwrap().parse::<usize>().unwrap();
+    let qp = args.next().unwrap().parse::<u8>().unwrap();
+    let gop = args.next().unwrap().parse::<u8>().unwrap();
+    let scale = args.next().unwrap().parse::<u32>().unwrap();
+    let mut e = Encoder::new(w, h, qp, gop, scale).unwrap();
+    assert!(w <= 128 && h <= 128);
+    let n = w*h*3/2;
+    let data = std::fs::read(path).unwrap();
+    let mut begin = 0usize;
+    let mut pts = 0u64;
+    while let Some(arg) = args.next() {
+        let duration = arg.parse::<u32>().unwrap();
+        let force = args.next().unwrap() == "1";
+        let end = begin.checked_add(n).unwrap();
+        assert!(begin <= end && end <= data.len());
+        let p = e.push(&data[begin..end], pts, duration, force).unwrap();
+        let count = p.counts;
+        eprintln!("{} {} {} {} {} {} {} {} {} {}", p.bytes.len(), p.timescale, p.pts,
+                  p.duration, p.keyframe as u8, p.frame_num, count.skip, count.inter, count.intra, count.pcm);
+        io::stdout().write_all(&p.bytes).unwrap();
+        io::stdout().write_all(e.reconstruction()).unwrap();
+        pts = pts.checked_add(duration as u64).unwrap();
+        begin = end;
+    }
+    assert!(begin == data.len());
+}
