@@ -1,0 +1,332 @@
+//! Bounded native FLAC. Independent mono or stereo 16-bit channels only.
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
+ghost { from native.List use take, drop };
+use crate::{layout, reader, wav};
+
+pub const MAX_INPUT: usize = 64 * 1024 * 1024;
+const MAX_FRAMES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Malformed,
+    Unsupported,
+    Truncated,
+    Checksum,
+    Limit,
+}
+
+#[derive(Clone, Copy)]
+struct Stream {
+    rate: u32,
+    channels: u16,
+    frames: usize,
+    block: usize,
+    min_bytes: usize,
+    max_bytes: usize,
+}
+
+#[derive(Drop)]
+pub struct Audio {
+    pub rate: u32,
+    pub pcm: layout::Pcm,
+    pub samples: Vec<u8>,
+}
+
+#[total]
+fn bytes24(input: &[u8], at: usize) -> Result<usize, Error> {
+    let (b, _) = reader::take(input, at, 3).map_err(|_| Error::Truncated)?;
+    if b.len() != 3 { return Err(Error::Truncated); }
+    Ok(u32::from_be_bytes([0, b[0], b[1], b[2]]) as usize)
+}
+
+/// Read the 36-bit sample count directly from the packed STREAMINFO field.
+#[never_panics]
+fn stream(input: &[u8]) -> Result<(Stream, usize), Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (p.0.frames ≡ of_big_endian (take 8 (drop 18 input.now)) % (2 ^ 36))
+        × (0 < p.0.frames) × (p.0.frames ≤ types.flac-MAX_FRAMES)
+        × (0 < p.0.channels) × (p.0.channels ≤ 2)
+        × (16 ≤ p.0.block) × (p.0.block ≤ 65535)
+        × (42 ≤ p.1) × (p.1 ≤ length input.now)
+    }
+{
+    if input.len() > MAX_INPUT { return Err(Error::Limit); }
+    if input.len() < 4 { return Err(Error::Truncated); }
+    if &input[..4] != b"fLaC" { return Err(Error::Unsupported); }
+    if input.len() < 42 { return Err(Error::Truncated); }
+    if input[4] & 127 != 0 || bytes24(input, 5)? != 34 { return Err(Error::Malformed); }
+    let (lo, _) = reader::read_u16(input, 8).map_err(|_| Error::Truncated)?;
+    let (hi, _) = reader::read_u16(input, 10).map_err(|_| Error::Truncated)?;
+    if lo < 16 || hi < lo { return Err(Error::Malformed); }
+    if lo != hi { return Err(Error::Unsupported); }
+    let min_bytes = bytes24(input, 12)?;
+    let max_bytes = bytes24(input, 15)?;
+    if max_bytes != 0 && min_bytes > max_bytes { return Err(Error::Malformed); }
+    let (bits, _) = reader::read_u64(input, 18).map_err(|_| Error::Truncated)?;
+    let rate = (bits >> 44) as u32;
+    let channels = ((bits >> 41) & 7) as u16 + 1;
+    let depth = ((bits >> 36) & 31) + 1;
+    let total = bits % (1u64 << 36);
+    if rate == 0 { return Err(Error::Malformed); }
+    if rate > 655350 || depth != 16 || channels > 2 || total == 0 {
+        return Err(Error::Unsupported);
+    }
+    if total > MAX_FRAMES as u64 { return Err(Error::Limit); }
+    let frames = total as usize;
+    let mut at = 42;
+    let mut last = input[4] & 128 != 0;
+    while !last {
+        let (tag, size_at) = reader::read_u8(input, at).map_err(|_| Error::Truncated)?;
+        if tag & 127 == 0 || tag & 127 == 127 { return Err(Error::Malformed); }
+        let n = bytes24(input, size_at)?;
+        let body = reader::skip(input, size_at, 3).map_err(|_| Error::Truncated)?;
+        at = reader::skip(input, body, n).map_err(|_| Error::Truncated)?;
+        last = tag & 128 != 0;
+    }
+    if at < 42 || at > input.len() { return Err(Error::Malformed); }
+    Ok((Stream { rate, channels, frames, block: hi as usize, min_bytes, max_bytes }, at))
+}
+
+#[never_panics]
+fn crc8(header: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for byte in header {
+        crc ^= *byte;
+        for _ in 0..8 {
+            let feedback = if crc & 0x80 != 0 { 7 } else { 0 };
+            crc = (crc << 1) ^ feedback;
+        }
+    }
+    crc
+}
+
+#[never_panics]
+fn crc16(frame: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for byte in frame {
+        crc ^= (*byte as u16) << 8;
+        for _ in 0..8 {
+            let feedback = if crc & 0x8000 != 0 { 0x8005 } else { 0 };
+            crc = (crc << 1) ^ feedback;
+        }
+    }
+    crc
+}
+
+#[total]
+fn byte(input: &[u8], pos: &mut usize) -> Result<u8, Error> {
+    let (n, next) = reader::read_u8(input, *pos).map_err(|_| Error::Truncated)?;
+    *pos = next;
+    Ok(n)
+}
+
+#[total]
+fn word(input: &[u8], pos: &mut usize) -> Result<u16, Error> {
+    let (n, next) = reader::read_u16(input, *pos).map_err(|_| Error::Truncated)?;
+    *pos = next;
+    Ok(n)
+}
+
+// A fixed-block frame number, encoded in the shortest UTF-8-like form.
+#[never_panics]
+fn number(input: &[u8], pos: &mut usize) -> Result<u32, Error> {
+    let first = byte(input, pos)?;
+    let (extra, mask, minimum) = match first {
+        0..=127 => return Ok(first as u32),
+        0xc0..=0xdf => (1, 31, 128),
+        0xe0..=0xef => (2, 15, 2048),
+        0xf0..=0xf7 => (3, 7, 65536),
+        0xf8..=0xfb => (4, 3, 2097152),
+        0xfc..=0xfd => (5, 1, 67108864),
+        _ => return Err(Error::Malformed),
+    };
+    let mut value = (first & mask) as u32;
+    for _ in 0..extra {
+        let b = byte(input, pos)?;
+        if b & 0xc0 != 0x80 { return Err(Error::Malformed); }
+        value = (value << 6) | (b & 63) as u32;
+    }
+    if value < minimum { return Err(Error::Malformed); }
+    Ok(value)
+}
+
+#[total]
+fn block_size(code: u8, input: &[u8], pos: &mut usize) -> Result<usize, Error>
+    ensures { (n : _) → result ≡ Ok n → (0 < n) × (n ≤ 65535) }
+{
+    let n = match code {
+        1 => 192,
+        2..=5 => 576usize << (code - 2),
+        6 => byte(input, pos)? as usize + 1,
+        7 => word(input, pos)? as usize + 1,
+        8..=15 => 256usize << (code - 8),
+        _ => return Err(Error::Malformed),
+    };
+    if n == 0 || n > 65535 { return Err(Error::Malformed); }
+    Ok(n)
+}
+
+#[total]
+fn sample_rate(code: u8, input: &[u8], pos: &mut usize, inherited: u32) -> Result<u32, Error> {
+    let rates = [0u32, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000];
+    match code {
+        0 => Ok(inherited),
+        1..=11 => Ok(rates[code as usize]),
+        12 => Ok(byte(input, pos)? as u32 * 1000),
+        13 => Ok(word(input, pos)? as u32),
+        14 => Ok(word(input, pos)? as u32 * 10),
+        _ => Err(Error::Malformed),
+    }
+}
+
+#[never_panics]
+fn header(input: &[u8], start: usize, index: u32, info: Stream) -> Result<(usize, usize), Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (0 < p.0) × (p.0 ≤ info.block) × (p.0 ≤ 65535)
+        × (start < p.1) × (p.1 ≤ length input.now)
+    }
+{
+    let mut at = start;
+    let sync = word(input, &mut at)?;
+    if sync == 0xfff9 { return Err(Error::Unsupported); }
+    if sync != 0xfff8 { return Err(Error::Malformed); }
+    let codes = byte(input, &mut at)?;
+    let format = byte(input, &mut at)?;
+    if format & 1 != 0 { return Err(Error::Malformed); }
+    let assignment = format >> 4;
+    let depth = (format >> 1) & 7;
+    if assignment > 1 || (depth != 0 && depth != 4) { return Err(Error::Unsupported); }
+    if assignment as u16 + 1 != info.channels { return Err(Error::Malformed); }
+    if number(input, &mut at)? != index { return Err(Error::Malformed); }
+    let n = block_size(codes >> 4, input, &mut at)?;
+    if n > info.block { return Err(Error::Malformed); }
+    if sample_rate(codes & 15, input, &mut at, info.rate)? != info.rate {
+        return Err(Error::Malformed);
+    }
+    let (sum, next) = reader::read_u8(input, at).map_err(|_| Error::Truncated)?;
+    if at < start { return Err(Error::Malformed); }
+    if crc8(&input[start..at]) != sum { return Err(Error::Checksum); }
+    Ok((n, next))
+}
+
+#[derive(Clone, Copy)]
+struct Channel<'a> {
+    data: &'a [u8],
+    repeated: bool,
+}
+
+// All supported subframes are byte-aligned. The low flag would introduce
+// wasted bits, requiring a different effective width and a bit reader.
+#[total]
+fn channel<'a>(input: &'a [u8], pos: &mut usize, count: usize) -> Result<Channel<'a>, Error>
+    requires { count ≤ 65535 }
+    ensures {
+        (c : _) → result ≡ Ok c →
+        (pos.old < pos.new) × (pos.new ≤ length input.now)
+        × (length c.data.now ≡ elim c.repeated [ true ↦ 2 | false ↦ 2 * count ])
+    }
+{
+    let (flag, body) = reader::read_u8(input, *pos).map_err(|_| Error::Truncated)?;
+    if flag & 128 != 0 { return Err(Error::Malformed); }
+    if flag != 0 && flag != 2 { return Err(Error::Unsupported); }
+    let n = if flag == 0 { 2 } else { 2 * count };
+    let (data, next) = reader::take(input, body, n).map_err(|_| Error::Truncated)?;
+    *pos = next;
+    Ok(Channel { data, repeated: flag == 0 })
+}
+
+#[never_panics]
+fn append_sample(out: &mut Vec<u8>, c: Channel, i: usize) -> Result<(), Error>
+    requires { i ≤ 65535 }
+    ensures { result ≡ Ok tt → length out.new ≡ length out.old + 2 }
+{
+    let at = if c.repeated { 0 } else { 2 * i };
+    let (sample, _) = reader::read_u16(c.data, at).map_err(|_| Error::Truncated)?;
+    out.extend_from_slice(&sample.to_le_bytes());
+    Ok(())
+}
+
+#[never_panics]
+fn interleave(out: &mut Vec<u8>, left: Channel, right: Channel, count: usize, stereo: bool)
+    -> Result<(), Error>
+    requires { count ≤ 65535 }
+    ensures {
+        result ≡ Ok tt → length out.new ≡ length out.old + elim stereo [
+            true ↦ count * 4 | false ↦ count * 2
+        ]
+    }
+{
+    for i in 0..count {
+        append_sample(out, left, i)?;
+        if stereo { append_sample(out, right, i)?; }
+    }
+    Ok(())
+}
+
+/// Check an entire encoded frame before appending any of its PCM.
+#[never_panics]
+fn frame(input: &[u8], start: usize, index: u32, info: Stream, remaining: usize,
+         out: &mut Vec<u8>) -> Result<(usize, usize), Error>
+    requires { (0 < info.channels) × (info.channels ≤ 2) }
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (start < p.1) × (p.1 ≤ length input.now) × (0 < p.0) × (p.0 ≤ remaining)
+        × (p.0 ≤ info.block) × (p.0 < remaining → p.0 ≡ info.block)
+        × (info.channels ≡ 1 → length out.new ≡ length out.old + p.0 * 2)
+        × (info.channels ≡ 2 → length out.new ≡ length out.old + p.0 * 4)
+    }
+{
+    let (n, mut at) = header(input, start, index, info)?;
+    if n > remaining || (n < remaining && n != info.block) {
+        return Err(Error::Malformed);
+    }
+    let left = channel(input, &mut at, n)?;
+    let stereo = info.channels == 2;
+    let right = if stereo { channel(input, &mut at, n)? } else { left };
+    let (sum, next) = reader::read_u16(input, at).map_err(|_| Error::Truncated)?;
+    let size = next - start;
+    if size < info.min_bytes || (info.max_bytes != 0 && size > info.max_bytes) {
+        return Err(Error::Malformed);
+    }
+    if crc16(&input[start..at]) != sum { return Err(Error::Checksum); }
+    interleave(out, left, right, n, stereo)?;
+    Ok((n, next))
+}
+
+/// Count complete interleaved PCM frames, one sample per channel per frame.
+#[never_panics]
+pub fn decode(input: &[u8]) -> Result<Audio, Error>
+    ensures {
+        (a : _) → result ≡ Ok a →
+        (a.pcm.frames ≡ of_big_endian (take 8 (drop 18 input.now)) % (2 ^ 36))
+        × (a.pcm.frames ≤ types.flac-MAX_FRAMES)
+        × (0 < a.pcm.channels) × (a.pcm.channels ≤ 2)
+        × (length a.samples ≡ a.pcm.frames * (a.pcm.channels * 2))
+    }
+{
+    let (info, mut at) = stream(input)?;
+    let mut samples = Vec::with_capacity(info.frames * (2 * info.channels as usize));
+    let mut done = 0usize;
+    let mut index = 0u32;
+    while done < info.frames {
+        let (block, next) = frame(input, at, index, info, info.frames - done, &mut samples)?;
+        done += block;
+        at = next;
+        index = index.checked_add(1).ok_or(Error::Limit)?;
+    }
+    if at != input.len() { return Err(Error::Malformed); }
+    let pcm = if info.channels == 1 {
+        layout::pcm(samples.len(), 1)
+    } else {
+        layout::pcm(samples.len(), 2)
+    }.map_err(|_| Error::Malformed)?;
+    Ok(Audio { rate: info.rate, pcm, samples })
+}
+
+#[never_panics]
+pub fn to_wav(input: &[u8]) -> Result<Vec<u8>, Error> {
+    let audio = decode(input)?;
+    wav::write(audio.rate, audio.pcm.channels as u16, &audio.samples).map_err(|_| Error::Limit)
+}

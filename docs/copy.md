@@ -14,7 +14,7 @@ build/rattleav -i fixtures/generated/pair-end.mp4 -c copy build/both.mp4
 build/rattleprobe -show_streams build/both.mp4
 ```
 
-The CLI accepts exactly `-i INPUT -c copy OUTPUT` or standalone `--help`. Both paths must be local UTF-8 paths. Use `./-input.mp4` for a name starting with a dash. The runtime needs no FFmpeg installation. There is no overwrite flag, per-track selection or encoder.
+Use `-i INPUT -c copy OUTPUT` for MP4 stream copy. The CLI also accepts standalone `--help` and a separate [FLAC conversion mode](flac.md). Both paths must be local UTF-8 paths. Use `./-input.mp4` for a name starting with a dash. The runtime needs no FFmpeg installation. There is no overwrite flag, per-track selection or encoder.
 
 ## Exit status
 

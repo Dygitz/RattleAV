@@ -81,7 +81,7 @@ pub fn write(rate: u32, channels: u16, samples: &[u8]) -> Result<Vec<u8>, Error>
         (file : _) → result ≡ Ok file →
         (length samples.now + 36 < 2 ^ 32) × (0 < channels) × (channels ≤ 2) ×
         (rate * (2 * channels) < 2 ^ 32) × (0 < rate) ×
-        (file ≡ specs.encode channels rate samples.now)
+        (file ≡ specs.wav_encode channels rate samples.now)
     }
 {
     let (_, byte_rate) = format(rate, channels, samples.len())?;

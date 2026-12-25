@@ -39,6 +39,7 @@ RATTLE_FIXTURES=fixtures/generated bash scripts/verify-smoke.sh
 | [Layouts](layout.md) | Every in-range element fits its row and backing storage under the constructor bounds. | [Boundary cases](../tests/layout/main.rt) include the final pixel of odd-sized chroma planes. |
 | [Downscaling](scale.md) | All 16 output lanes of a SIMD block match the scalar formula. Separate contracts cover the tail and final column. | [Plane tests](../tests/scale/check.py) compare both paths with an integer reference across all 1,021 possible sums. |
 | [PCM WAV](wav.md) | Canonical encoding followed by the specified chunk reads recovers sample bytes, rate and channel count. | [Python wave](../tests/wav/check.py) and [FFmpeg](../tests/wav/reference.py) compare PCM bytes in both directions. |
+| [FLAC](flac.md) | Interleaving and frame traversal yield exactly the sample count declared by STREAMINFO, with two bytes per channel sample. | [Conversion tests](../tests/test_flac.py) compare WAV bytes and counts against known PCM and FFmpeg. |
 | [PNG](png.md) | The executable row loop implements the inverse filter. For each filter the inverse recovers any valid forward-filtered row given the same neighbors. | [FFmpeg](../tests/png/check.py) decodes the generated RGB and RGBA cases. |
 | [DEFLATE](inflate.md) | Successful decoding yields exactly the requested length. The bit cursor stays within its input. | [Python zlib](../tests/inflate/check.py) supplies stored, fixed and dynamic blocks. |
 

@@ -1,9 +1,9 @@
 # RattleAV
 
-**RattleAV** inspects local MP4 files and copies their compressed tracks into new MP4s. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
+**RattleAV** inspects local MP4 files, copies compressed tracks into new MP4s and decodes a subset of FLAC to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
 
 - `rattleprobe` prints track metadata, dimensions and declared durations as JSON. It seeks past media payloads and handles movie headers at either end.
-- [`rattleav`](docs/copy.md) copies every supported H.264 and AAC-LC track without re-encoding. It refuses to overwrite an existing path.
+- [`rattleav`](docs/copy.md) copies every supported H.264 and AAC-LC track without re-encoding. It also [converts FLAC to PCM16 WAV](docs/flac.md). Both operations refuse to overwrite an existing path.
 
 [v0.1 preview notes](docs/preview.md) · [Probe compatibility](docs/rattleprobe-v0.1.md) · [Proof coverage](docs/proof-coverage.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md)
 
@@ -31,6 +31,14 @@ To check a copy independently, install ffprobe and run the command below. The [r
 ```sh
 python3 -B fixtures/roundtrip.py input.mp4 output.mp4
 ```
+
+## Convert FLAC to WAV
+
+```sh
+build/rattleav -i input.flac -c pcm_s16le output.wav
+```
+
+This first decoder accepts 16-bit mono and independent stereo with constant or verbatim subframes. Many FLAC files use prediction, which returns an unsupported-format error. Choose a new output name on a filesystem that supports the same atomic publication as MP4 copying. See the [FLAC guide](docs/flac.md) for limits, checksum coverage and a reproducible example.
 
 ## Inspect streams
 
@@ -108,7 +116,7 @@ The [PNG decoder](docs/png.md) returns packed RGB or RGBA pixels from
 non-interlaced 8-bit truecolor images. It supports all five scanline
 filters and includes a [bounded zlib decoder](docs/inflate.md).
 
-WAV and PNG are library APIs. The two command-line tools still target MP4.
+The PNG decoder and scaler are library APIs. The FLAC command uses the WAV writer directly.
 
 ## Proofs, tests and performance
 

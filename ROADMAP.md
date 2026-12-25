@@ -4,11 +4,14 @@ Use [rattleprobe](docs/preview.md) to inspect a local MP4 and [rattleav](docs/co
 
 ## Where to start
 
-The [shared layouts](docs/layout.md) support [PCM WAV](docs/wav.md) and
-[truecolor PNG](docs/png.md). The remaining v0.3 work can proceed in parallel.
-[#25](https://github.com/Dygitz/RattleAV/issues/25) compares a vectorized
-scaler with a reference implementation. [#26](https://github.com/Dygitz/RattleAV/issues/26)
-decodes a lossless FLAC subset to PCM.
+The [shared layouts](docs/layout.md) support [PCM WAV](docs/wav.md),
+[truecolor PNG](docs/png.md), [2× downscaling](docs/scale.md) and
+[FLAC to WAV conversion](docs/flac.md).
+
+The next independent experiments cover
+[fragmented MP4](https://github.com/Dygitz/RattleAV/issues/27),
+[WebM inspection](https://github.com/Dygitz/RattleAV/issues/28) and
+[one H.264 intra frame](https://github.com/Dygitz/RattleAV/issues/29).
 
 ## [v0.1 · Inspect MP4 files](https://github.com/Dygitz/RattleAV/milestone/1)
 

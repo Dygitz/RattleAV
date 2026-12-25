@@ -1,4 +1,4 @@
-//! Copy every supported MP4 track into a new file without decoding.
+//! Copy MP4 tracks or decode a supported native FLAC stream to PCM16 WAV.
 mod reader;
 mod boxes;
 mod movie;
@@ -10,18 +10,23 @@ mod probe;
 mod index;
 mod packets;
 mod writer;
+mod layout;
+mod wav;
+mod flac;
 
 ghost { from Rattle.std.specs.System.Linux use ends_at_first_zero };
 
 use boxes::Walker;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::linux;
 use std::os::unix::fs::OpenOptionsExt;
 
 const HELP: &str = "Usage: rattleav -i INPUT -c copy OUTPUT\n\
 Copy all supported H.264 and AAC-LC tracks between local MP4 files.\n\
+Usage: rattleav -i INPUT -c pcm_s16le OUTPUT\n\
+Decode 16-bit mono or stereo FLAC with constant or verbatim subframes to WAV.\n\
 OUTPUT must be a new file. Use ./ before a filename starting with a dash.\n\
 Example: rattleav -i input.mp4 -c copy output.mp4\n";
 
@@ -39,12 +44,14 @@ enum Error {
     Io(&'static str),
     Unsupported(&'static str),
     Writer(writer::Error),
+    Flac(flac::Error),
 }
 
 #[derive(Drop)]
 struct Arguments {
     input: String,
     output: String,
+    pcm: bool,
 }
 
 fn local(path: &str) -> Result<(), Error> {
@@ -66,13 +73,14 @@ fn options() -> Result<Option<Arguments>, Error> {
         return Ok(None);
     }
     if first != "-i" {
-        return Err(Error::Usage("expected -i INPUT -c copy OUTPUT"));
+        return Err(Error::Usage("expected -i INPUT -c CODEC OUTPUT"));
     }
     let input = args.next().ok_or(Error::Usage("missing input"))?;
-    let flag = args.next().ok_or(Error::Usage("missing -c copy"))?;
-    let codec = args.next().ok_or(Error::Usage("missing copy"))?;
-    if flag != "-c" || codec != "copy" {
-        return Err(Error::Usage("only -c copy is supported"));
+    let flag = args.next().ok_or(Error::Usage("missing -c CODEC"))?;
+    let codec = args.next().ok_or(Error::Usage("missing codec"))?;
+    let pcm = codec == "pcm_s16le";
+    if flag != "-c" || (!pcm && codec != "copy") {
+        return Err(Error::Usage("expected -c copy or -c pcm_s16le"));
     }
     let output = args.next().ok_or(Error::Usage("missing output"))?;
     if args.next().is_some() {
@@ -80,7 +88,7 @@ fn options() -> Result<Option<Arguments>, Error> {
     }
     local(input.as_str())?;
     local(output.as_str())?;
-    Ok(Some(Arguments { input, output }))
+    Ok(Some(Arguments { input, output, pcm }))
 }
 
 /// Establish the precondition for passing a byte slice to the Linux ABI.
@@ -125,18 +133,7 @@ fn publish(file: &File, path: &str) -> Result<(), Error> {
 }
 
 #[unconfined]
-fn run(input: &str, output: &str) -> Result<(), Error> {
-    // Do not wait for a writer when opening a named pipe.
-    let file = OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(input)
-        .map_err(|_| Error::Io("cannot open input"))?;
-    if !file.metadata().map_err(|_| Error::Io("cannot inspect input"))?.is_file() {
-        return Err(Error::Unsupported("expected a regular input file"));
-    }
-    if fs::symlink_metadata(output).is_ok() {
-        return Err(Error::Io("output already exists"));
-    }
-    let mut walker = Walker::new(file).map_err(|_| Error::Io("cannot determine input size"))?;
-    let plan = writer::plan(&mut walker, false).map_err(Error::Writer)?;
+fn stage(output: &str) -> Result<File, Error> {
     let parent = match output.rsplit_once('/') {
         None => ".",
         Some(("", _)) => "/",
@@ -144,8 +141,37 @@ fn run(input: &str, output: &str) -> Result<(), Error> {
     };
     // No temporary name exists. Linux reclaims the anonymous inode if
     // writing fails or the process is interrupted before publication.
-    let mut staged = OpenOptions::new().write(true).custom_flags(O_TMPFILE).open(parent)
-        .map_err(|_| Error::Io("cannot create anonymous output, check directory and O_TMPFILE support"))?;
+    OpenOptions::new().write(true).custom_flags(O_TMPFILE).open(parent)
+        .map_err(|_| Error::Io("cannot create anonymous output, check directory and O_TMPFILE support"))
+}
+
+#[unconfined]
+fn convert_flac(mut file: File, len: u64, output: &str) -> Result<(), Error> {
+    if len > flac::MAX_INPUT as u64 { return Err(Error::Flac(flac::Error::Limit)); }
+    let mut input = vec![0u8; len as usize];
+    file.read_exact(&mut input).map_err(|_| Error::Io("cannot read FLAC input"))?;
+    let wave = flac::to_wav(&input).map_err(Error::Flac)?;
+    let mut staged = stage(output)?;
+    staged.write_all(&wave).map_err(|_| Error::Io("cannot write WAV output"))?;
+    publish(&staged, output)
+}
+
+#[unconfined]
+fn run(input: &str, output: &str, pcm: bool) -> Result<(), Error> {
+    // Do not wait for a writer when opening a named pipe.
+    let file = OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(input)
+        .map_err(|_| Error::Io("cannot open input"))?;
+    let meta = file.metadata().map_err(|_| Error::Io("cannot inspect input"))?;
+    if !meta.is_file() {
+        return Err(Error::Unsupported("expected a regular input file"));
+    }
+    if fs::symlink_metadata(output).is_ok() {
+        return Err(Error::Io("output already exists"));
+    }
+    if pcm { return convert_flac(file, meta.len(), output); }
+    let mut walker = Walker::new(file).map_err(|_| Error::Io("cannot determine input size"))?;
+    let plan = writer::plan(&mut walker, false).map_err(Error::Writer)?;
+    let mut staged = stage(output)?;
     writer::write(&mut walker, &plan, &mut staged).map_err(Error::Writer)?;
     publish(&staged, output)
 }
@@ -157,17 +183,23 @@ fn main() -> u8 {
             if io::stdout().write_all(HELP.as_bytes()).is_ok() { return 0; }
             Error::Io("cannot print help")
         }
-        Ok(Some(args)) => match run(args.input.as_str(), args.output.as_str()) {
+        Ok(Some(args)) => match run(args.input.as_str(), args.output.as_str(), args.pcm) {
             Ok(()) => return 0,
             Err(e) => e,
         },
         Err(e) => e,
     };
+    use flac::Error as F;
     use writer::Error as W;
     let (code, kind, note) = match error {
         Error::Usage(s) => (2, "usage", s),
         Error::Io(s) => (3, "io", s),
         Error::Unsupported(s) => (5, "unsupported", s),
+        Error::Flac(F::Malformed) => (4, "malformed", "invalid FLAC structure"),
+        Error::Flac(F::Truncated) => (4, "malformed", "truncated FLAC input"),
+        Error::Flac(F::Checksum) => (4, "malformed", "FLAC checksum mismatch"),
+        Error::Flac(F::Unsupported) => (5, "unsupported", "expected 16-bit constant or verbatim FLAC"),
+        Error::Flac(F::Limit) => (5, "unsupported", "FLAC size limit exceeded"),
         Error::Writer(W::Io) => (3, "io", "cannot read input or write output"),
         Error::Writer(W::Malformed) => (4, "malformed", "invalid MP4 structure"),
         Error::Writer(W::Unsupported) => (5, "unsupported", "cannot copy this MP4 layout"),

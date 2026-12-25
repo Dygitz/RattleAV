@@ -14,7 +14,7 @@ Use [`wav::read(input)`](../src/wav.rt) with a complete RIFF WAVE byte slice. A 
 
 ## What is proved
 
-The [AnTT specification](../tests/wav/specs/Lib.antt) describes the complete canonical file. The production writer proves that its successful output equals `encode`. The reader proves the little-endian field values, bounded chunk body and padded next offset against the same definitions. Each successful chunk advances by at least eight bytes. A successful read delivers complete frames covering the returned byte slice.
+The [AnTT specification](../tests/wav/specs/Lib.antt) describes the complete canonical file. The production writer proves that its successful output equals `wav_encode`. The reader proves the little-endian field values, bounded chunk body and padded next offset against the same definitions. Each successful chunk advances by at least eight bytes. A successful read delivers complete frames covering the returned byte slice.
 
 The `metadata` theorem checks the RIFF and chunk lengths, chunk tags, PCM format, bit depth, byte rate and frame alignment. The `roundtrip` theorem reads the format body at the first chunk, follows its length to the next chunk, then extracts exactly the declared data bytes. For supported field widths this recovers the original channel count, sample rate and complete byte sequence, including an empty sequence.
 

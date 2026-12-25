@@ -1,1 +1,5 @@
-../../tests/writer/specs/Lib.antt
+pub mod Writer
+pub mod Wave
+
+pub from Rattle.rattleav.specs.Writer use placement, encode
+pub from Rattle.rattleav.specs.Wave use header, wav_encode, field, body, next

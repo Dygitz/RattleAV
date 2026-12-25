@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget, length, ◌≡◌, ◌+◌, ◌*◌, true, false, ◌≤◌
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.rattleav.crate.given use flac-interleave-given, flac-decode-given
+
+abbrev pub flac-interleave {𝓁} : flac-interleave-given {𝓁, _}
+flac-interleave = record {
+    loop-i = λ now.
+        (now.i ≤ now.i-end) × (length now.out.old ≡ length now.out-initial.old + elim now.stereo [
+             true ↦ now.i * 4 | false ↦ now.i * 2
+        ]);
+}
+
+
+abbrev pub flac-decode {𝓁} : flac-decode-given {𝓁, _}
+flac-decode = record {
+    loop-done = λ now.
+        (now.done ≤ now.info.frames)
+        × (now.info.channels ≡ 1 → length now.samples ≡ now.done * 2)
+        × (now.info.channels ≡ 2 → length now.samples ≡ now.done * 4);
+}
