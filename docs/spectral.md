@@ -30,7 +30,11 @@ AAC block without the container or an ADTS header.
   separate accumulators for spectral gains and intensity positions. Values
   outside 0–255 for gains are malformed. Intensity positions outside
   −155 to 100 are unsupported.
-- The decoder rejects perceptual noise substitution, pulse data, temporal
+- Noise bands (book 13) use a nine-bit initial energy difference, then
+  Huffman differences. The decoder accepts accumulated noise levels
+  from −100 through 155. It keeps the bands in transmitted order for
+  [noise synthesis](synthesis.md). Correlated stereo noise is unsupported.
+- The decoder rejects pulse data, temporal
   noise shaping, gain control, prediction, coupling, program and data
   elements, SBR, HE-AAC and additional audio elements. A file can probe
   successfully and still use one of these tools.

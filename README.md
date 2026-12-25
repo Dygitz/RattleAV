@@ -160,6 +160,8 @@ The probe and MP4-to-MP4 copy commands still require unfragmented MP4.
 
 The [AAC-LC spectral reader](docs/spectral.md) pairs each MP4 packet with
 quantized mono or stereo coefficients, window groups and scalefactors.
+The [AAC-LC decoder](docs/synthesis.md) reconstructs 1,024 PCM16 samples
+per channel per packet, carrying the overlap between successive windows.
 
 The [Baseline H.264 access reader](docs/access.md) streams compressed
 pictures from MP4. The [picture decoder](docs/picture.md) uses

@@ -1,0 +1,438 @@
+//! Fixed-point AAC-LC synthesis. One decoder per stream, before edits.
+use crate::spectral::{Band, Channel, Frame, Error};
+
+const ONE: i64 = 1073741824;
+
+#[derive(Clone, Copy)]
+struct Pair { re: i64, im: i64 }
+
+// Roots of unity for all pre-, post- and butterfly rotations. Generate
+// Q30 pairs from a Q45 rotation through pi/4096 once per decoder.
+#[never_panics]
+fn roots() -> Result<Vec<Pair>, Error> {
+    let mut x = 1i64 << 45;
+    let mut y = 0i64;
+    let mut table = Vec::with_capacity(8192);
+    for _ in 0..8192 {
+        if x < -(1 << 46) || x > 1 << 46 || y < -(1 << 46) || y > 1 << 46 {
+            return Err(Error::Unsupported);
+        }
+        table.push(Pair { re: (x + 16384) >> 15, im: (y + 16384) >> 15 });
+        let c = 35184361739802i128;
+        let s = 26986072763i128;
+        let next = x as i128 * c - y as i128 * s;
+        let other = x as i128 * s + y as i128 * c;
+        x = ((next + (1 << 44)) >> 45) as i64;
+        y = ((other + (1 << 44)) >> 45) as i64;
+    }
+    Ok(table)
+}
+
+// Kaiser-Bessel derived rising half, alpha 4 (long) or 6 (short).
+// I0(2 sqrt(x)) = sum x^j / (j!)^2. Both x and each term are in Q30.
+#[never_panics]
+fn kbd(n: usize) -> Result<Vec<i64>, Error> {
+    if n != 128 && n != 1024 { return Err(Error::Malformed); }
+    let factor = if n == 1024 { 169558512509u128 } else { 381506653144u128 };
+    let mut total = 0u64;
+    let mut sums = Vec::with_capacity(n);
+    for p in 0..n+1 {
+        let x = factor * p as u128 * (n-p) as u128 / (n as u128 * n as u128);
+        if x > 100 * (ONE as u128) { return Err(Error::Unsupported); }
+        let mut term = ONE as u64;
+        for j in 1..49u128 {
+            total = total.checked_add(term).ok_or(Error::Unsupported)?;
+            if term == 0 { break; }
+            let divisor = j*j*ONE as u128;
+            if divisor == 0 { return Err(Error::Unsupported); }
+            let v = term as u128 * x / divisor;
+            if v > u64::MAX as u128 { return Err(Error::Unsupported); }
+            term = v as u64;
+        }
+        if p < n { sums.push(total); }
+    }
+    if total == 0 { return Err(Error::Malformed); }
+    let mut result = Vec::with_capacity(n);
+    for value in sums {
+        let sq = ((value as u128) << 60) / total as u128;
+        let mut v = 0u64;
+        for i in 0..30 {
+            let test = v | (1u64 << (29-i));
+            if test as u128 * test as u128 <= sq { v = test; }
+        }
+        if v > ONE as u64 { return Err(Error::Unsupported); }
+        result.push(v as i64);
+    }
+    Ok(result)
+}
+
+#[total]
+fn bound(x: i128) -> Result<i64, Error>
+    ensures { (r : _) → result ≡ Ok r → (pos 0 -ℤ pos (2 ^ 59) ≤ℤ r) × (r ≤ℤ pos (2 ^ 59)) }
+{
+    if x < -(1 << 59) || x > 1 << 59 { return Err(Error::Unsupported); }
+    Ok(x as i64)
+}
+
+// Rotate Q20 spectral values by Q30 roots. Every stage checks guard bits.
+#[total]
+fn rotate(p: Pair, root: Pair) -> Result<Pair, Error>
+    ensures {
+        (r : _) → result ≡ Ok r →
+        (pos 0 -ℤ pos (2 ^ 59) ≤ℤ r.re) × (r.re ≤ℤ pos (2 ^ 59)) ×
+        (pos 0 -ℤ pos (2 ^ 59) ≤ℤ r.im) × (r.im ≤ℤ pos (2 ^ 59))
+    }
+{
+    let c = root.re as i128;
+    let s = root.im as i128;
+    if c < -(1 << 31) || c > 1 << 31 || s < -(1 << 31) || s > 1 << 31 {
+        return Err(Error::Unsupported);
+    }
+    let a = p.re as i128;
+    let b = p.im as i128;
+    let re = (c*a).checked_sub(s*b).ok_or(Error::Unsupported)?;
+    let im = (c*b).checked_add(s*a).ok_or(Error::Unsupported)?;
+    Ok(Pair {
+        re: bound(re.checked_add(1 << 29).ok_or(Error::Unsupported)? >> 30)?,
+        im: bound(im.checked_add(1 << 29).ok_or(Error::Unsupported)? >> 30)?,
+    })
+}
+
+#[total]
+fn reverse(value: usize, short: bool) -> Result<usize, Error>
+    ensures { (r : _) → result ≡ Ok r → (r < 2048) }
+{
+    if value >= 2048 { return Err(Error::Malformed); }
+    let mut r = 0usize;
+    for j in 0..11 { r |= ((value >> j) & 1) << (10-j); }
+    if r >= 2048 { return Err(Error::Malformed); }
+    Ok(if short { r >> 3 } else { r })
+}
+
+// A positive 2N-point FFT on N pre-rotated coefficients and N zeros.
+// The final rotation evaluates the half-sample shift, including the N/2
+// origin shift, then divides by N. Both transform sizes share the roots.
+#[never_panics]
+fn imdct(input: &[i64], roots: &[Pair]) -> Result<Vec<i64>, Error>
+    ensures {
+        (r : _) → result ≡ Ok r →
+        ((length input.now ≡ 128) ⊎ (length input.now ≡ 1024)) ×
+        (length r ≡ 2 * length input.now)
+    }
+{
+    let n = input.len();
+    if (n != 128 && n != 1024) || roots.len() != 8192 { return Err(Error::Malformed); }
+    let step = 2048 / n;
+    let mut data = vec![Pair { re: 0, im: 0 }; 2*n];
+    for k in 0..n {
+        let at = reverse(k, n == 128)?;
+        if at >= data.len() || k*step >= 8192 { return Err(Error::Malformed); }
+        data[at] = rotate(Pair { re: input[k], im: 0 }, roots[k*step])?;
+    }
+    for stage in 0..11 {
+        let half = 1usize << stage;
+        if half == 0 || half >= 2*n { break; }
+        let delta = 4096 / half;
+        for block in 0..n/half {
+            let lo = 2*block*half;
+            for j in 0..half {
+                let at = lo + j;
+                let other = at + half;
+                if other >= data.len() || j*delta >= 8192 { return Err(Error::Malformed); }
+                let a = data[at];
+                let b = rotate(data[other], roots[j*delta])?;
+                data[at] = Pair { re: bound(a.re as i128 + b.re as i128)?,
+                                  im: bound(a.im as i128 + b.im as i128)? };
+                data[other] = Pair { re: bound(a.re as i128 - b.re as i128)?,
+                                     im: bound(a.im as i128 - b.im as i128)? };
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(2*n);
+    for i in 0..2*n {
+        let j = i + n/2;
+        let angle = j*step + step/2;
+        if angle >= 8192 || j % (2*n) >= data.len() { return Err(Error::Malformed); }
+        let p = rotate(data[j % (2*n)], roots[angle])?;
+        let shift = if n == 128 { 7 } else { 10 };
+        out.push((p.re + (n as i64 / 2)) >> shift);
+    }
+    if out.len() != 2*n { return Err(Error::Malformed); }
+    Ok(out)
+}
+
+// Apply a quarter-power scale to a signed Q20 or Q28 value. Moving the
+// exponent origin to +160 avoids truncating a negative division.
+#[total]
+fn scale(x: i64, exponent: i32, extra: u32) -> Result<i64, Error>
+    ensures { (r : _) → result ≡ Ok r → (pos 0 -ℤ pos (2 ^ 59) ≤ℤ r) × (r ≤ℤ pos (2 ^ 59)) }
+{
+    if exponent < -155 || exponent > 155 || extra > 8 { return Err(Error::Unsupported); }
+    let a = (160 + exponent) as usize;
+    let factors = [1073741824i128,1276901417,1518500250,1805811301];
+    let f = factors[a % 4];
+    if f <= 0 || f > (1 << 31) { return Err(Error::Unsupported); }
+    let v = (x as i128).checked_mul(f).ok_or(Error::Unsupported)?;
+    let shift = 70 + extra;
+    let whole = (a / 4) as u32;
+    if whole >= shift {
+        if whole > shift + 8 { return Err(Error::Unsupported); }
+        return bound(v.checked_mul(1i128 << (whole - shift)).ok_or(Error::Unsupported)?);
+    }
+    let bits = shift - whole;
+    bound(v.checked_add(1 << (bits-1)).ok_or(Error::Unsupported)? >> bits)
+}
+
+// For a quantized magnitude q, compute floor(cbrt(q)*2^28) one bit at
+// a time. Multiply by the signed coefficient before applying the scale.
+#[never_panics]
+fn expand(q: i32, sf: i32) -> Result<i64, Error> {
+    if q < -8191 || q > 8191 || sf < 0 || sf > 255 { return Err(Error::Malformed); }
+    if q == 0 { return Ok(0); }
+    let magnitude = if q < 0 { -q } else { q };
+    let target = (magnitude as u128) << 84;
+    let mut v = 0u64;
+    for i in 0..33 {
+        let x = v | (1u64 << (32-i));
+        if x >= 1 << 33 { return Err(Error::Unsupported); }
+        let c = x as u128;
+        if c*c*c <= target { v = x; }
+    }
+    if v >= 1 << 33 { return Err(Error::Unsupported); }
+    scale(v as i64 * q as i64, sf - 100, 8)
+}
+
+// Synthesize one unit-energy vector per noise band. Use a deterministic
+// 32-bit sequence for interoperability with the pinned floating decoder.
+// Integer square root keeps the normalization independent of host libm.
+#[never_panics]
+fn noise_band(state: &mut u32, out: &mut [i64], band: Band) -> Result<(), Error> {
+    if band.start >= band.end || band.end > 1024 || out.len() != 1024 ||
+       band.book != 13 || band.scale < -100 || band.scale > 155 {
+        return Err(Error::Malformed);
+    }
+    let mut energy = 0u128;
+    for i in band.start..band.end {
+        *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let value = i32::from_le_bytes(state.to_le_bytes()) as i64;
+        if i >= 1024 { return Err(Error::Malformed); }
+        out[i] = value;
+        energy = energy.checked_add((value * value) as u128).ok_or(Error::Unsupported)?;
+    }
+    let mut root = 0u64;
+    for j in 0..37 {
+        let trial = root | (1u64 << (36-j));
+        if trial as u128 * trial as u128 <= energy { root = trial; }
+    }
+    if root == 0 { return Err(Error::Malformed); }
+    for i in band.start..band.end {
+        if i >= 1024 { return Err(Error::Malformed); }
+        let q = ((out[i] as i128) << 28) / root as i128;
+        if q < -(1 << 29) || q > 1 << 29 { return Err(Error::Malformed); }
+        out[i] = scale(q as i64, band.scale, 8)?;
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn inverse(c: &Channel, right: bool, state: &mut u32) -> Result<Vec<i64>, Error> {
+    if c.coeffs.len() != 1024 || c.bands.len() > 128 || c.shape > 1 || c.sequence > 3 {
+        return Err(Error::Malformed);
+    }
+    let mut out = vec![0i64; 1024];
+    let mut last = 0usize;
+    for band in &c.bands {
+        if band.start < last || band.start >= band.end || band.end > 1024 {
+            return Err(Error::Malformed);
+        }
+        last = band.end;
+        if band.book == 0 || band.book == 13 { continue; }
+        if band.book > 11 {
+            if right && (band.book == 14 || band.book == 15) { continue; }
+            return Err(Error::Unsupported);
+        }
+        for i in band.start..band.end {
+            if i >= 1024 || i >= out.len() { return Err(Error::Malformed); }
+            out[i] = expand(c.coeffs[i], band.scale)?;
+        }
+    }
+    if c.noise.len() > 112 { return Err(Error::Malformed); }
+    for &band in &c.noise { noise_band(state, &mut out, band)?; }
+    Ok(out)
+}
+
+// Intensity stereo copies a scaled, possibly inverted left band. For
+// ordinary mid/side coding recover L=M+S and R=M-S without attenuation.
+#[never_panics]
+fn stereo(other: &[Band], bands: &[Band], left: &mut [i64], right: &mut [i64]) -> Result<(), Error> {
+    if left.len() != 1024 || right.len() != 1024 { return Err(Error::Malformed); }
+    for (index, b) in bands.iter().enumerate() {
+        if b.end > 1024 { return Err(Error::Malformed); }
+        if !b.ms && b.book < 14 { continue; }
+        let lband = other.get(index).ok_or(Error::Malformed)?;
+        if lband.start != b.start || lband.end != b.end { return Err(Error::Malformed); }
+        if b.book == 13 || lband.book == 13 {
+            if b.book == 13 && lband.book == 13 { return Err(Error::Unsupported); }
+            if b.book < 14 { continue; }
+        }
+        for i in b.start..b.end {
+            if i >= 1024 { return Err(Error::Malformed); }
+            let l = left[i];
+            let r = right[i];
+            if b.book == 14 || b.book == 15 {
+                if b.scale < -155 || b.scale > 155 { return Err(Error::Unsupported); }
+                let value = scale(l, -b.scale, 0)?;
+                right[i] = if (b.book == 14) != b.ms { bound(-(value as i128))? } else { value };
+            } else {
+                left[i] = bound(l as i128 + r as i128)?;
+                right[i] = bound(l as i128 - r as i128)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Previous and current half-window lengths must match. Start and stop
+// windows connect 1024 to 128 and 128 to 1024, respectively.
+#[total]
+fn transition(prev: u8, seq: u8) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt →
+        (((prev ≡ 0) ⊎ (prev ≡ 3)) × ((seq ≡ 0) ⊎ (seq ≡ 1))) ⊎
+        (((prev ≡ 1) ⊎ (prev ≡ 2)) × ((seq ≡ 2) ⊎ (seq ≡ 3)))
+    }
+{
+    if prev > 3 || seq > 3 { return Err(Error::Malformed); }
+    if (prev == 1 || prev == 2) != (seq == 2 || seq == 3) {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+#[total]
+fn pcm(value: i128) -> i16
+    ensures { value ≤ℤ pos 0 -ℤ pos (32768 * 2 ^ 20) → result ≡ pos 0 -ℤ pos 32768 }
+    ensures { pos (32767 * 2 ^ 20) ≤ℤ value → result ≡ pos 32767 }
+{
+    if value <= -(32768 << 20) { return -32768; }
+    if value >= 32767 << 20 { return 32767; }
+    let rounded = (value + (1 << 19)) >> 20;
+    if rounded <= -32768 { return -32768; }
+    if rounded >= 32767 { return 32767; }
+    rounded as i16
+}
+
+#[derive(Drop)]
+pub struct Decoder {
+    rotations: Vec<Pair>,
+    long: Vec<i64>,
+    short: Vec<i64>,
+    previous: [u8; 2],
+    shape: [u8; 2],
+    overlap: Vec<i64>,
+    channels: usize,
+    failed: bool,
+    seed: u32,
+}
+
+impl Decoder {
+    #[never_panics]
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self { rotations: roots()?, long: kbd(1024)?, short: kbd(128)?,
+            previous: [0; 2], shape: [0; 2], overlap: vec![0; 2048], channels: 0, failed: false, seed: 0x1f2e3d4c })
+    }
+
+    // Rising half indexed from its outside edge. Reverse this for the
+    // falling half. A transition pads the short half with 448 zeros and
+    // 448 ones, placing it at the center of the long half.
+    #[never_panics]
+    fn weight(&self, i: usize, shape: u8, short: bool, padded: bool) -> Result<i64, Error> {
+        let j = if padded {
+            if i < 448 { return Ok(0); }
+            if i >= 576 { return Ok(ONE); }
+            i - 448
+        } else { i };
+        let small = short || padded;
+        if j >= 1024 || (small && j >= 128) { return Err(Error::Malformed); }
+        if shape == 1 {
+            let k = if small { &self.short } else { &self.long };
+            return k.get(j).copied().ok_or(Error::Malformed);
+        }
+        let angle = (2*j+1) * if small { 8 } else { 1 };
+        Ok(self.rotations.get(angle).ok_or(Error::Malformed)?.im)
+    }
+
+    #[never_panics]
+    fn window(&self, src: &[i64], c: &Channel, earlier: u8) -> Result<Vec<i64>, Error> {
+        if src.len() != 1024 { return Err(Error::Malformed); }
+        let short = c.sequence == 2;
+        let n = if short { 128usize } else { 1024usize };
+        let blocks = if short { 8 } else { 1 };
+        let mut out = vec![0i64; 2048];
+        for b in 0..blocks {
+            let start = b * n;
+            if start+n > 1024 { return Err(Error::Malformed); }
+            let at = if short { 448 + start } else { 0 };
+            let raw = imdct(&src[start..start+n], &self.rotations)?;
+            if raw.len() != 2*n { return Err(Error::Malformed); }
+            for i in 0..2*n {
+                let left = i < n;
+                let index = if left { i } else { 2*n-1-i };
+                let padded = if left { c.sequence == 3 } else { c.sequence == 1 };
+                let shape = if left && b == 0 { earlier } else { c.shape };
+                let w = self.weight(index, shape, short, padded)?;
+                if w < 0 || w > ONE { return Err(Error::Unsupported); }
+                let value = (raw[i] as i128 * w as i128 + (1 << 29)) >> 30;
+                if at+i >= out.len() { return Err(Error::Malformed); }
+                out[at+i] = bound(out[at+i] as i128 + value)?;
+            }
+        }
+        Ok(out)
+    }
+
+    // Do not reuse overlap from a bad access unit. Decode from a fresh
+    // boundary after any failure.
+    #[never_panics]
+    pub fn next(&mut self, frame: &Frame) -> Result<Vec<i16>, Error>
+        ensures {
+            (r : _) → result ≡ Ok r →
+            ((self.new.channels ≡ 1) ⊎ (self.new.channels ≡ 2)) ×
+            (length r ≡ 1024 * self.new.channels)
+        }
+    {
+        if self.failed { return Err(Error::Failed); }
+        self.failed = true;
+        let count = frame.channels.len();
+        if count < 1 || count > 2 || (self.channels != 0 && count != self.channels) {
+            return Err(Error::Malformed);
+        }
+        self.channels = count;
+        for i in 0..count { transition(self.previous[i], frame.channels[i].sequence)?; }
+        let mut left = inverse(&frame.channels[0], false, &mut self.seed)?;
+        let mut right = Vec::new();
+        if count == 2 {
+            let r = &frame.channels[1];
+            right = inverse(r, true, &mut self.seed)?;
+            stereo(&frame.channels[0].bands, &r.bands, &mut left, &mut right)?;
+        }
+        let mut result = vec![0i16; 1024 * count];
+        if self.overlap.len() != 2048 { return Err(Error::Malformed); }
+        for i in 0..count {
+            let c = &frame.channels[i];
+            let data = if i == 0 { &left } else { &right };
+            let w = self.window(data, c, self.shape[i])?;
+            if w.len() != 2048 { return Err(Error::Malformed); }
+            self.previous[i] = c.sequence;
+            self.shape[i] = c.shape;
+            for j in 0..1024 {
+                let p = 1024*i + j;
+                if p >= self.overlap.len() || j*count+i >= result.len() { return Err(Error::Malformed); }
+                result[j*count+i] = pcm(w[j] as i128 + self.overlap[p] as i128);
+                self.overlap[p] = w[j+1024];
+            }
+        }
+        if count != self.channels || result.len() != 1024*count { return Err(Error::Malformed); }
+        self.failed = false;
+        Ok(result)
+    }
+}

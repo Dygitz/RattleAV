@@ -57,6 +57,15 @@ magnitudes. The [tests](../tests/spectral/check.py) check table assignments,
 group ordering, masks and packet metadata against independent examples.
 These contracts do not establish equivalence to the AAC specification.
 
+## AAC-LC reconstruction
+
+The [synthesis contracts](synthesis.md) check transform sizes, rotation
+bounds, long and short window transitions, PCM saturation and the exact
+number of interleaved samples. [Tests](../tests/synthesis/check.py) measure
+the reconstruction error and signal-to-noise ratio against a pinned
+floating-point decoder. These numerical tolerances apply to the fixtures.
+Noise substitution uses a deterministic sequence for comparison.
+
 ## Fragmented MP4
 
 The [fragment reader](fragments.md) proves signed offset arithmetic, the
