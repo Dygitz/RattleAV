@@ -1,0 +1,49 @@
+//! Feed separate padded source planes and write tight Y, Cb, Cr.
+mod layout;
+mod crop;
+mod resize;
+
+use crop::{view, Rect};
+use std::io::{self, Write};
+
+fn invalid() {
+    let r = Rect { x: 0, y: 0, width: 3, height: 2 };
+    let Ok(v) = view(3, 2, [3, 2, 2], [6, 2, 2], r) else { panic!() };
+    let mut out = [17u8; 10];
+    let y = [0u8; 6];
+    let c = [0u8; 2];
+    for (w, h) in [(0, 2), (3, 0), (32769, 2), (3, usize::MAX)] {
+        assert!(resize::size(w, h).is_err());
+        assert!(resize::scale(v, &y, &c, &c, w, h, &mut out).is_err());
+    }
+    assert!(resize::scale(v, &y, &c, &c, 3, 2, &mut out[..9]).is_err());
+    assert!(resize::scale(v, &y, &c, &c, 2, 2, &mut out).is_err());
+    assert!(resize::scale(v, &y, &c, &c[..1], 3, 2, &mut out).is_err());
+    let mut forged = v;
+    forged.cr.x = 1;
+    assert!(resize::scale(forged, &y, &c, &c, 3, 2, &mut out).is_err());
+    for b in out { assert!(b == 17); }
+}
+
+#[unconfined]
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let Some(path) = args.next() else { invalid(); return };
+    let mut p = [0usize; 11];
+    for i in 0..11 { p[i] = args.next().unwrap().parse::<usize>().unwrap(); }
+    let (w, h, sy, sb, sr) = (p[0], p[1], p[2], p[3], p[4]);
+    let r = Rect { x: p[5], y: p[6], width: p[7], height: p[8] };
+    let (dw, dh) = (p[9], p[10]);
+    let bytes = std::fs::read(path).unwrap();
+    let ny = sy.checked_mul(h).unwrap();
+    let nb = sb.checked_mul(h / 2 + h % 2).unwrap();
+    assert!(ny <= bytes.len());
+    let (y, chroma) = bytes.split_at(ny);
+    assert!(nb <= chroma.len());
+    let (cb, cr) = chroma.split_at(nb);
+    let Ok(v) = view(w, h, [sy, sb, sr], [y.len(), cb.len(), cr.len()], r) else { panic!() };
+    let Ok(n) = resize::size(dw, dh) else { panic!() };
+    let mut out = vec![0u8; n];
+    resize::scale(v, y, cb, cr, dw, dh, &mut out).unwrap();
+    io::stdout().write_all(&out).unwrap();
+}
