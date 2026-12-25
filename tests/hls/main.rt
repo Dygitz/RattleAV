@@ -1,0 +1,28 @@
+//! Print the planned byte intervals, followed by the exact playlist.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod avc;
+mod timing;
+mod fragments;
+mod hls;
+
+use std::fs::File;
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2; };
+    let mut w = boxes::Walker::new(File::open(path).unwrap()).unwrap();
+    match hls::plan(&mut w) {
+        Err(e) => { eprintln!("{:?}", e); 1 }
+        Ok(p) => {
+            println!("{} {} {}", p.init.start, p.init.end, p.timescale);
+            for s in p.segments {
+                println!("{} {} {} {}", s.bytes.start, s.bytes.end, s.number, s.duration);
+            }
+            print!("{}", p.playlist);
+            0
+        }
+    }
+}

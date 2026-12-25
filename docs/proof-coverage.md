@@ -55,6 +55,14 @@ the decode clock by its duration. Tests check the choice of track, defaults
 and associated media box against synthetic cases and ffprobe. The contracts
 do not establish that different runs have disjoint payloads.
 
+## Local HLS
+
+The [HLS planner](hls.md) proves contiguous sample positions and clocks
+within each successful step, the difference of rounded endpoints and the
+whole-second ceiling. [Playback tests](../tests/test_hls.py) check the
+playlist, directory publication and independent segment decoding.
+The slice prefix checks assume the remaining H.264 syntax is valid.
+
 ## WebM
 
 The [WebM reader](webm.md) bounds variable-length integers and proves that

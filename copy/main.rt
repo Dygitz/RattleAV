@@ -1,4 +1,4 @@
-//! Copy MP4 tracks or decode a supported native FLAC stream to PCM16 WAV.
+//! Copy MP4 tracks, package fragmented MP4 as HLS or decode FLAC to WAV.
 mod reader;
 mod boxes;
 mod movie;
@@ -14,6 +14,9 @@ mod writer;
 mod layout;
 mod wav;
 mod flac;
+mod fragments;
+mod hls;
+mod package;
 
 ghost { from Rattle.std.specs.System.Linux use ends_at_first_zero };
 
@@ -28,7 +31,9 @@ const HELP: &str = "Usage: rattleav -i INPUT -c copy OUTPUT\n\
 Copy all supported H.264 and AAC-LC tracks between local MP4 files.\n\
 Usage: rattleav -i INPUT -c pcm_s16le OUTPUT\n\
 Decode 16-bit mono or stereo FLAC with constant or verbatim subframes to WAV.\n\
-OUTPUT must be a new file. Use ./ before a filename starting with a dash.\n\
+Usage: rattleav -i INPUT -c copy -f hls DIRECTORY\n\
+Package one supported fragmented AVC track as a local HLS presentation.\n\
+OUTPUT or DIRECTORY must be new. Use ./ before a filename starting with a dash.\n\
 Example: rattleav -i input.mp4 -c copy output.mp4\n";
 
 // Linux x86-64. O_TMPFILE includes O_DIRECTORY and must omit O_EXCL to allow linking.
@@ -46,13 +51,17 @@ enum Error {
     Unsupported(&'static str),
     Writer(writer::Error),
     Flac(flac::Error),
+    Hls(fragments::Error),
 }
+
+#[derive(Drop)]
+enum Mode { Copy, Pcm, Hls }
 
 #[derive(Drop)]
 struct Arguments {
     input: String,
     output: String,
-    pcm: bool,
+    mode: Mode,
 }
 
 fn local(path: &str) -> Result<(), Error> {
@@ -84,12 +93,21 @@ fn options() -> Result<Option<Arguments>, Error> {
         return Err(Error::Usage("expected -c copy or -c pcm_s16le"));
     }
     let output = args.next().ok_or(Error::Usage("missing output"))?;
+    let (output, mode) = if output == "-f" && !pcm {
+        let format = args.next().ok_or(Error::Usage("missing format"))?;
+        if format != "hls" { return Err(Error::Usage("expected -f hls")); }
+        let dir = args.next().ok_or(Error::Usage("missing output directory"))?;
+        local(dir.as_str())?;
+        (dir.trim_end_matches('/').to_string(), Mode::Hls)
+    } else {
+        (output, if pcm { Mode::Pcm } else { Mode::Copy })
+    };
     if args.next().is_some() {
         return Err(Error::Usage("expected one output and no extra arguments"));
     }
     local(input.as_str())?;
     local(output.as_str())?;
-    Ok(Some(Arguments { input, output, pcm }))
+    Ok(Some(Arguments { input, output, mode }))
 }
 
 /// Establish the precondition for passing a byte slice to the Linux ABI.
@@ -158,7 +176,7 @@ fn convert_flac(mut file: File, len: u64, output: &str) -> Result<(), Error> {
 }
 
 #[unconfined]
-fn run(input: &str, output: &str, pcm: bool) -> Result<(), Error> {
+fn run(input: &str, output: &str, mode: Mode) -> Result<(), Error> {
     // Do not wait for a writer when opening a named pipe.
     let file = OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(input)
         .map_err(|_| Error::Io("cannot open input"))?;
@@ -169,8 +187,9 @@ fn run(input: &str, output: &str, pcm: bool) -> Result<(), Error> {
     if fs::symlink_metadata(output).is_ok() {
         return Err(Error::Io("output already exists"));
     }
-    if pcm { return convert_flac(file, meta.len(), output); }
+    if let Mode::Pcm = mode { return convert_flac(file, meta.len(), output); }
     let mut walker = Walker::new(file).map_err(|_| Error::Io("cannot determine input size"))?;
+    if let Mode::Hls = mode { return package::run(&mut walker, output); }
     let plan = writer::plan(&mut walker, false).map_err(Error::Writer)?;
     let mut staged = stage(output)?;
     writer::write(&mut walker, &plan, &mut staged).map_err(Error::Writer)?;
@@ -184,7 +203,7 @@ fn main() -> u8 {
             if io::stdout().write_all(HELP.as_bytes()).is_ok() { return 0; }
             Error::Io("cannot print help")
         }
-        Ok(Some(args)) => match run(args.input.as_str(), args.output.as_str(), args.pcm) {
+        Ok(Some(args)) => match run(args.input.as_str(), args.output.as_str(), args.mode) {
             Ok(()) => return 0,
             Err(e) => e,
         },
@@ -192,6 +211,7 @@ fn main() -> u8 {
     };
     use flac::Error as F;
     use writer::Error as W;
+    use fragments::Error as H;
     let (code, kind, note) = match error {
         Error::Usage(s) => (2, "usage", s),
         Error::Io(s) => (3, "io", s),
@@ -201,6 +221,9 @@ fn main() -> u8 {
         Error::Flac(F::Checksum) => (4, "malformed", "FLAC checksum mismatch"),
         Error::Flac(F::Unsupported) => (5, "unsupported", "expected 16-bit constant or verbatim FLAC"),
         Error::Flac(F::Limit) => (5, "unsupported", "FLAC size limit exceeded"),
+        Error::Hls(H::Io) => (3, "io", "cannot read fragmented MP4"),
+        Error::Hls(H::Malformed | H::Range | H::Time) => (4, "malformed", "invalid MP4 fragments or timeline"),
+        Error::Hls(H::Unsupported | H::Limit) => (5, "unsupported", "expected one independently segmented AVC track"),
         Error::Writer(W::Io) => (3, "io", "cannot read input or write output"),
         Error::Writer(W::Malformed) => (4, "malformed", "invalid MP4 structure"),
         Error::Writer(W::Unsupported) => (5, "unsupported", "cannot copy this MP4 layout"),
