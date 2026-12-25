@@ -46,6 +46,17 @@ RATTLE_FIXTURES=fixtures/generated bash scripts/verify-smoke.sh
 The linked guides describe which parsing, validation and file operations
 remain outside each theorem. FFmpeg comparisons run when fixtures are enabled.
 
+## AAC-LC spectral decoding
+
+The [spectral reader](spectral.md) checks packet size before allocation.
+Its bit cursor advances by exactly the requested width on success and
+stays within the packet. Each coefficient write checks its destination
+against the band end and 1,024-line frame bound and its magnitude against
+8,191. The [codebooks](books.md) bound scale differences and escaped
+magnitudes. The [tests](../tests/spectral/check.py) check table assignments,
+group ordering, masks and packet metadata against independent examples.
+These contracts do not establish equivalence to the AAC specification.
+
 ## Fragmented MP4
 
 The [fragment reader](fragments.md) proves signed offset arithmetic, the

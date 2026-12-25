@@ -1,0 +1,369 @@
+//! One AAC-LC raw_data_block per ordinary MP4 sample. See docs/spectral.md.
+use crate::boxes::{self, Walker};
+use crate::{aac, books, movie, packets, sample};
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Malformed,
+    Unsupported,
+    Io,
+    Packets(packets::Error),
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+pub struct Band {
+    pub start: usize,
+    pub end: usize,
+    pub book: u8,
+    pub scale: i32,
+    pub ms: bool,
+}
+
+#[derive(Drop)]
+pub struct Channel {
+    pub sequence: u8,
+    pub shape: u8,
+    pub bands: Vec<Band>,
+    pub coeffs: Vec<i32>,
+}
+
+#[derive(Drop)]
+pub struct Frame {
+    pub channels: Vec<Channel>,
+}
+
+#[derive(Drop)]
+pub struct Unit {
+    pub frame: Frame,
+    pub packet: packets::Packet,
+}
+
+#[derive(Drop)]
+pub struct Stream {
+    pub config: aac::Audio,
+    packets: packets::Packets,
+    failed: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Bits<'a> {
+    pub bytes: &'a [u8],
+    pub pos: usize,
+}
+
+// A read may finish at the last bit, never beyond it.
+#[total]
+fn advance(at: usize, count: usize, len: usize) -> Result<usize, Error>
+    ensures {
+        (end : _) → result ≡ Ok end →
+        (end ≡ at + count) × (end ≤ 8 * len) × (count ≤ 32)
+    }
+{
+    if count > 32 || len > 1536 || at > 8 * len || count > 8 * len - at {
+        return Err(Error::Malformed);
+    }
+    Ok(at + count)
+}
+
+impl Bits<'_> {
+    #[never_panics]
+    pub fn take(&mut self, n: usize) -> Result<u32, Error>
+        ensures {
+            (v : _) → result ≡ Ok v →
+            (self.new.pos ≡ self.old.pos + n) × (self.new.pos ≤ 8 * length self.old.bytes.now)
+            × (n ≤ 8 → v < 256)
+        }
+    {
+        let end = advance(self.pos, n, self.bytes.len())?;
+        let mut value = 0u32;
+        for pos in self.pos..end {
+            let x = *self.bytes.get(pos/8).ok_or(Error::Malformed)?;
+            value = value.wrapping_shl(1) | ((x >> (7 - pos%8)) & 1) as u32;
+        }
+        if n <= 8 && value >= 256 { return Err(Error::Malformed); }
+        self.pos = end;
+        Ok(value)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Windows {
+    sequence: u8,
+    shape: u8,
+    max: usize,
+    groups: usize,
+    lengths: [usize; 8],
+}
+
+// Group lengths count consecutive short windows sharing one set of sections.
+#[never_panics]
+fn windows(b: &mut Bits, rate: u32) -> Result<Windows, Error> {
+    if b.take(1)? != 0 { return Err(Error::Malformed); }
+    let sequence = b.take(2)? as u8;
+    let shape = b.take(1)? as u8;
+    let short = sequence == 2;
+    let max = b.take(if short { 4 } else { 6 })? as usize;
+    let limit = if short { 14 } else if rate == 32000 { 51 } else { 49 };
+    if max > limit { return Err(Error::Malformed); }
+    let mut lengths = [1usize; 8];
+    let mut group = 0usize;
+    if short {
+        for _ in 0..7 {
+            if group > 6 || lengths[group] > 7 { return Err(Error::Malformed); }
+            if b.take(1)? == 0 { group += 1; } else { lengths[group] += 1; }
+        }
+    } else if b.take(1)? != 0 {
+        return Err(Error::Unsupported);
+    }
+    if group > 7 { return Err(Error::Malformed); }
+    Ok(Windows { sequence, shape, max, groups: group+1, lengths })
+}
+
+// Spectral lines at scalefactor band edges. The 32 kHz long table has
+// two additional high-frequency boundaries.
+#[never_panics]
+fn edge(rate: u32, short: bool, i: usize) -> Result<usize, Error> {
+    if short {
+        return [0,4,8,12,16,20,28,36,44,56,68,80,96,112,128]
+            .get(i).copied().ok_or(Error::Malformed);
+    }
+    if rate != 32000 && i == 49 { return Ok(1024); }
+    [0,4,8,12,16,20,24,28,32,36,40,48,56,64,72,80,88,96,108,120,132,144,
+     160,176,196,216,240,264,292,320,352,384,416,448,480,512,544,576,608,
+     640,672,704,736,768,800,832,864,896,928,960,992,1024]
+        .get(i).copied().ok_or(Error::Malformed)
+}
+
+#[derive(Clone, Copy)]
+struct Section {
+    book: u8,
+    scale: i32,
+}
+
+#[never_panics]
+fn sections(b: &mut Bits, w: Windows, gain: i32, right: bool) -> Result<Vec<Section>, Error> {
+    let mut slots = Vec::new();
+    let short = w.sequence == 2;
+    let width = if short { 3 } else { 5 };
+    let escape = if short { 7 } else { 31 };
+    if w.max > 51 || w.groups > 8 { return Err(Error::Malformed); }
+    for _ in 0..w.groups {
+        let mut left = w.max;
+        while left > 0 {
+            let book = b.take(4)? as u8;
+            if book == 12 || (book >= 14 && !right) { return Err(Error::Malformed); }
+            if book == 13 { return Err(Error::Unsupported); }
+            let mut count = 0usize;
+            loop {
+                let n = b.take(width)? as usize;
+                if n > left { return Err(Error::Malformed); }
+                count = count.checked_add(n).ok_or(Error::Malformed)?;
+                left -= n;
+                if n != escape { break; }
+            }
+            if count == 0 { return Err(Error::Malformed); }
+            for _ in 0..count { slots.push(Section { book, scale: 0 }); }
+        }
+    }
+    // Intensity positions and regular spectral scalefactors accumulate separately.
+    let mut amplitude = gain;
+    let mut intensity = 0i32;
+    for slot in &mut slots {
+        if slot.book == 0 { continue; }
+        let delta = books::scale(b)?;
+        if slot.book >= 14 {
+            intensity = intensity.checked_add(delta).ok_or(Error::Malformed)?;
+            if intensity < -155 || intensity > 100 { return Err(Error::Unsupported); }
+            slot.scale = intensity;
+        } else {
+            amplitude = amplitude.checked_add(delta).ok_or(Error::Malformed)?;
+            if amplitude < 0 || amplitude > 255 { return Err(Error::Malformed); }
+            slot.scale = amplitude;
+        }
+    }
+    Ok(slots)
+}
+
+// Validate a single destination and signed quantized amplitude before every write.
+#[total]
+fn line(at: usize, end: usize, value: i32) -> Result<usize, Error>
+    ensures {
+        (next : _) → result ≡ Ok next →
+        (next ≡ at + 1) × (at < end) × (end ≤ 1024) × (pos 0 -ℤ pos 8191 ≤ℤ value) × (value ≤ℤ pos 8191)
+    }
+{
+    if at >= end || end > 1024 || value < -8191 || value > 8191 { return Err(Error::Malformed); }
+    Ok(at+1)
+}
+
+#[never_panics]
+fn unpack(b: &mut Bits, band: Band, data: &mut [i32]) -> Result<(), Error> {
+    if band.book == 0 || band.book >= 14 { return Ok(()); }
+    let width = if band.book < 5 { 4 } else { 2 };
+    let mut at = band.start;
+    while at < band.end {
+        let values = books::tuple(b, band.book)?;
+        for i in 0..width {
+            let x = values[i];
+            let next = line(at, band.end, x)?;
+            *data.get_mut(at).ok_or(Error::Malformed)? = x;
+            at = next;
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn channel(b: &mut Bits, rate: u32, common: Option<Windows>, right: bool,
+           mask: &[bool], mode: u32) -> Result<Channel, Error> {
+    let gain = b.take(8)? as u8 as i32;
+    let w = match common { Some(x) => x, None => windows(b, rate)? };
+    let slots = sections(b, w, gain, right && common.is_some())?;
+    // pulse_data_present, tns_data_present, gain_control_data_present
+    for _ in 0..3 {
+        if b.take(1)? != 0 { return Err(Error::Unsupported); }
+    }
+    let mut coeffs = vec![0i32; 1024];
+    let mut bands = Vec::new();
+    let mut window = 0usize;
+    let short = w.sequence == 2;
+    if w.groups > 8 || w.max > 51 { return Err(Error::Malformed); }
+    // Codewords are grouped by band, then by window. Reorder the metadata
+    // into window order and write the lines directly to their final indices.
+    for g in 0..w.groups {
+        let count = w.lengths[g];
+        if window > 7 || count == 0 || count > 8-window { return Err(Error::Malformed); }
+        for j in 0..count {
+            for s in 0..w.max {
+                let i = g*w.max + s;
+                let slot = *slots.get(i).ok_or(Error::Malformed)?;
+                let base = (window+j)*128;
+                let lo = edge(rate, short, s)?;
+                let hi = edge(rate, short, s+1)?;
+                if hi > 1024 || lo >= hi || base+hi > 1024 { return Err(Error::Malformed); }
+                let ms = match mode {
+                    0 => false,
+                    1 => *mask.get(i).ok_or(Error::Malformed)?,
+                    2 => {
+                        if slot.book >= 14 { return Err(Error::Unsupported); }
+                        true
+                    }
+                    _ => return Err(Error::Malformed),
+                };
+                bands.push(Band { start: base+lo, end: base+hi, book: slot.book, scale: slot.scale, ms });
+            }
+        }
+        for s in 0..w.max {
+            for j in 0..count {
+                let i = (window+j)*w.max+s;
+                unpack(b, *bands.get(i).ok_or(Error::Malformed)?, &mut coeffs)?;
+            }
+        }
+        window += count;
+    }
+    if window != (if short { 8 } else { 1 }) { return Err(Error::Malformed); }
+    Ok(Channel { sequence: w.sequence, shape: w.shape, bands, coeffs })
+}
+
+#[never_panics]
+fn fill(b: &mut Bits) -> Result<(), Error> {
+    let mut count = b.take(4)? as usize;
+    if count == 15 { count = 14 + b.take(8)? as usize; }
+    if count == 0 { return Ok(()); }
+    // EXT_FILL carries opaque stuffing, including encoder identification.
+    // Never discard extensions such as SBR as if they were stuffing.
+    if b.take(4)? != 0 { return Err(Error::Unsupported); }
+    b.take(4)?;
+    for _ in 1..count { b.take(8)?; }
+    Ok(())
+}
+
+#[total]
+fn limit(c: aac::Audio) -> Result<usize, Error> {
+    if c.frame_samples != 1024 || !matches!(c.sample_rate, 32000 | 44100 | 48000)
+        || !matches!(c.channels, 1 | 2) { return Err(Error::Unsupported); }
+    Ok(768 * c.channels as usize)
+}
+
+#[never_panics]
+pub fn parse(data: &[u8], config: aac::Audio) -> Result<Frame, Error> {
+    if data.is_empty() || data.len() > limit(config)? { return Err(Error::Malformed); }
+    let mut b = Bits { bytes: data, pos: 0 };
+    let mut channels = Vec::new();
+    loop {
+        let kind = b.take(3)?;
+        if kind == 7 { break; }
+        if kind == 6 { fill(&mut b)?; continue; }
+        if kind > 1 { return Err(Error::Unsupported); }
+        if !channels.is_empty() || kind+1 != config.channels as u32 { return Err(Error::Malformed); }
+        b.take(4)?; // element_instance_tag, exactly one audio element
+        let rate = config.sample_rate;
+        let mut common = None;
+        let mut mode = 0;
+        let mut mask = Vec::new();
+        if kind == 1 && b.take(1)? != 0 {
+            let w = windows(&mut b, rate)?;
+            if w.groups > 8 || w.max > 51 { return Err(Error::Malformed); }
+            common = Some(w);
+            mode = b.take(2)?;
+            if mode > 2 { return Err(Error::Malformed); }
+            if mode == 1 {
+                for _ in 0..w.groups*w.max { mask.push(b.take(1)? != 0); }
+            }
+        }
+        channels.push(channel(&mut b, rate, common, false, &mask, mode)?);
+        if kind == 1 { channels.push(channel(&mut b, rate, common, true, &mask, mode)?); }
+    }
+    if channels.is_empty() { return Err(Error::Malformed); }
+    let padding = (8 - b.pos%8)%8;
+    if b.take(padding)? != 0 || b.pos/8 != data.len() { return Err(Error::Malformed); }
+    Ok(Frame { channels })
+}
+
+#[unconfined]
+#[never_panics]
+pub fn read(w: &mut Walker, scale: u32, track: &movie::Track) -> Result<Stream, Error> {
+    if track.handler != movie::SOUN { return Err(Error::Unsupported); }
+    let desc = sample::read(w, track).map_err(|e| match e {
+        sample::Error::Io => Error::Io,
+        sample::Error::Unsupported => Error::Unsupported,
+        _ => Error::Malformed,
+    })?;
+    if desc.tag != sample::MP4A { return Err(Error::Unsupported); }
+    let config = aac::read(w, desc.config).map_err(|e| match e {
+        aac::Error::Io => Error::Io,
+        aac::Error::Unsupported => Error::Unsupported,
+        _ => Error::Malformed,
+    })?;
+    limit(config)?;
+    let packets = packets::read(w, scale, track).map_err(Error::Packets)?;
+    Ok(Stream { config, packets, failed: false })
+}
+
+impl Stream {
+    #[unconfined]
+    #[never_panics]
+    pub fn next(&mut self, w: &mut Walker) -> Result<Option<Unit>, Error> {
+        if self.failed { return Err(Error::Failed); }
+        self.failed = true;
+        let Some(packet) = self.packets.next(w).map_err(Error::Packets)? else {
+            self.failed = false;
+            return Ok(None);
+        };
+        let size = packet.sample.size as usize;
+        if packet.duration == 0 || size == 0 || size > limit(self.config)? {
+            return Err(Error::Malformed);
+        }
+        let mut bytes = vec![0u8; size];
+        let span = boxes::Span { start: packet.sample.offset,
+            end: packet.sample.offset + packet.sample.size as u64, depth: 0 };
+        w.read_at(span, 0, &mut bytes).map_err(|e| match e {
+            boxes::Error::Io => Error::Io,
+            _ => Error::Malformed,
+        })?;
+        let frame = parse(&bytes, self.config)?;
+        self.failed = false;
+        Ok(Some(Unit { frame, packet }))
+    }
+}
