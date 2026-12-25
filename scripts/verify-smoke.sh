@@ -46,6 +46,7 @@ python3 -B tests/test_hls.py "$work/rattleav"
 python3 -B tests/test_trim.py "$work/rattleav"
 python3 -B tests/test_join.py "$work/rattleav"
 python3 -B tests/test_decode.py "$work/rattleav"
+python3 -B tests/test_filter.py "$work/rattleav"
 python3 -B tests/test_extract.py "$work/rattleav"
 python3 -B tests/test_sync.py "$work/rattleav"
 python3 -B tests/test_flac.py "$work/rattleav" ${RATTLE_FIXTURES:+"$RATTLE_FIXTURES"}

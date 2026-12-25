@@ -3,3 +3,6 @@ pub mod Wave
 
 pub from Rattle.rattleav.specs.Writer use placement, encode
 pub from Rattle.rattleav.specs.Wave use header, wav_encode, field, body, next
+
+pub mod Scale
+pub from Rattle.rattleav.specs.Scale use get_or, pixel, average

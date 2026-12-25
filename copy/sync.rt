@@ -111,7 +111,7 @@ fn write(w: &mut Walker, video: u32, audio: u32, dir: &str) -> Result<(), Error>
     let mut report = Report { file, video, audio, clock: None, duration: None, decoded: 0,
                           frames: 0, until: 0, consumed: 0 };
     let mut pixels = package::create(format!("{}/video.yuv", dir).as_str())?;
-    decode::write(w, video, &mut pixels, Some(&mut report))?;
+    decode::write(w, video, &mut pixels, Some(&mut report), None)?;
     package::finish(report.file)?;
     package::finish(pixels)
 }

@@ -1,6 +1,6 @@
 # RattleAV
 
-**RattleAV** inspects local MP4 and WebM files, copies compressed tracks into new MP4s and decodes supported H.264 video to YUV and AAC-LC or FLAC audio to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
+**RattleAV** inspects local MP4 and WebM files, copies compressed tracks into new MP4s and decodes supported H.264 video to YUV or RGB and AAC-LC or FLAC audio to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
 
 - `rattleprobe` prints track metadata as JSON and seeks past media payloads. It reads MP4 movie headers at either end of a file and [VP9 and Opus tracks in WebM](docs/webm.md).
 - [`rattleav`](docs/copy.md) copies all or selected H.264 and AAC-LC tracks without re-encoding. It also [decodes Baseline H.264](docs/decode.md), [packages fragmented MP4 as local HLS](docs/hls.md) and converts [AAC-LC](docs/extract.md) or [FLAC](docs/flac.md) to PCM16 WAV. Each operation requires a new destination.
@@ -68,6 +68,15 @@ The file contains cropped 8-bit Y, Cb and Cr planes in decode order.
 Use the JSON lines for dimensions and exact frame times after a successful
 exit. The [decoder guide](docs/decode.md) includes a sample input, format
 limits and speed and memory measurements through 1080p.
+
+To [crop, resize and convert to RGB](docs/filters.md) while decoding, give
+the source matrix, range and chroma siting explicitly. This example assumes
+a 640 × 360 video with limited-range BT.709 and centered chroma. Omit
+`-rgb` and its value for planar YUV420 output.
+
+```sh
+build/rattleav -i input.mp4 -map 0:0 -c rawvideo -crop 10:6:620:348 -scale 310:174 -rgb bt709:limited:center small.rgb >small.jsonl
+```
 
 ## Trim a video
 
@@ -231,7 +240,7 @@ The [PNG decoder](docs/png.md) returns packed RGB or RGBA pixels from
 non-interlaced 8-bit truecolor images. It supports all five scanline
 filters and includes a [bounded zlib decoder](docs/inflate.md).
 
-The PNG decoder, crop, resize and color operations are library APIs. The FLAC and AAC commands share the WAV header writer.
+The PNG decoder is a library API. The FLAC and AAC commands share the WAV header writer.
 
 ## Proofs, tests and performance
 

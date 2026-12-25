@@ -49,6 +49,11 @@ prove() {
     local target=$1 root=$2 source=$3 output=$4 file
     local inputs=()
     for file in "$root"/proofs/*.antt; do
+        # The shared SIMD proof imports goals generated under the current crate name.
+        if [[ $target == rattleav && ${file##*/} == Lib.antt ]]; then
+            sed 's/Rattle\.scale\.crate\.needs/Rattle.rattleav.crate.needs/' "$file" > "$work/Lib.antt"
+            file="$work/Lib.antt"
+        fi
         inputs+=(--antt "${file##*/}=$file")
     done
     for file in "$root"/specs/*.antt; do

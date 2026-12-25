@@ -1,5 +1,5 @@
 //! Selected-stream raw video. Only publish the name after the final frame.
-use crate::{access, avc, movie, picture, sample, writer, Error};
+use crate::{access, avc, filter, movie, picture, sample, writer, Error};
 use crate::boxes::Walker;
 use crate::sync::Report;
 use std::fs::File;
@@ -49,12 +49,23 @@ fn advance(offset: u64, bytes: usize, width: u32, height: u32) -> Result<u64, Er
 #[unconfined]
 #[never_panics]
 pub(crate) fn write(w: &mut Walker, index: u32, staged: &mut File,
-                    mut sync: Option<&mut Report>) -> Result<(), Error> {
+                    mut sync: Option<&mut Report>, filters: Option<filter::Options>) -> Result<(), Error> {
     let movie = movie::read(w).map_err(|e| Error::Writer(writer::header_error(e)))?;
     let track = movie.tracks.get(index as usize).ok_or(Error::Usage("stream index out of range"))?;
     if track.handler != movie::VIDE { return Err(Error::Unsupported("select a video track")); }
     let mut stream = access::read(w, movie.timescale, track).map_err(access_error)?;
     if let Some(t) = &mut sync { t.configure(w, movie.timescale, track)?; }
+    let mut pipeline = match filters {
+        Some(opt) => {
+            let (w, h) = stream.dimensions();
+            Some(filter::prepare(opt, w, h)?)
+        },
+        None => None,
+    };
+    let fields = match &pipeline {
+        Some(f) => f.fields(),
+        None => String::new(),
+    };
     let mut decoder = picture::Decoder::new();
     let mut report = io::stdout();
     let mut n = 0u64;
@@ -68,13 +79,21 @@ pub(crate) fn write(w: &mut Walker, index: u32, staged: &mut File,
         if let Some(t) = &mut sync {
             if !t.frame(source, p, c, offset, data.len())? { continue; }
         }
-        let end = advance(offset, data.len(), c.width, c.height)?;
-        staged.write_all(&data).map_err(|_| Error::Io("cannot write video output"))?;
+        let (pixels, width, height, end) = if let Some(f) = &mut pipeline {
+            f.apply(&data)?;
+            let bytes = f.pixels();
+            let end = f.advance(offset, bytes.len())?;
+            (bytes, f.width, f.height, end)
+        } else {
+            let end = advance(offset, data.len(), c.width, c.height)?;
+            (data.as_slice(), c.width as usize, c.height as usize, end)
+        };
+        staged.write_all(pixels).map_err(|_| Error::Io("cannot write video output"))?;
         if sync.is_some() { offset = end; continue; }
         let line = format!(
-            "{{\"frame\":{},\"stream\":{},\"track_id\":{},\"width\":{},\"height\":{},\"offset\":{},\"bytes\":{},\"timescale\":{},\"dts\":{},\"pts\":{},\"duration\":{},\"keyframe\":{}}}\n",
-            source, index, c.track, c.width, c.height, offset, data.len(), c.timescale,
-            p.dts, p.pts, p.duration, p.sync);
+            "{{\"frame\":{},\"stream\":{},\"track_id\":{},\"width\":{},\"height\":{},\"offset\":{},\"bytes\":{},\"timescale\":{},\"dts\":{},\"pts\":{},\"duration\":{},\"keyframe\":{}{}}}\n",
+            source, index, c.track, width, height, offset, pixels.len(), c.timescale,
+            p.dts, p.pts, p.duration, p.sync, fields);
         report.write_all(line.as_bytes()).map_err(|_| Error::Io("cannot write timing report"))?;
         offset = end;
     }

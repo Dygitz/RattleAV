@@ -319,6 +319,12 @@ fn parse(data: &[u8], c: Config, packet: packets::Packet, expected: Option<u32>)
 }
 
 impl Stream {
+    /// The sole avc1 description fixes the visible size for the entire stream.
+    #[total]
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.config.width as usize, self.config.height as usize)
+    }
+
     /// A failed read invalidates this cursor, including failures late in the sample.
     #[unconfined]
     #[never_panics]

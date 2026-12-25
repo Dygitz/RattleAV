@@ -15,6 +15,9 @@ Use exactly one `-map 0:N`. N is the zero-based stream index among **all**
 tracks in movie order. If audio comes first and video second, use `0:1`.
 The command decodes only the selected video. There is no audio in the output.
 
+For optional cropping, resizing and RGB24 output, see the [filter
+guide](filters.md). The layout below describes the default command.
+
 ## Read the frames
 
 Each frame is a succession of tightly packed 8-bit planes after deblocking

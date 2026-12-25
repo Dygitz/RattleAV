@@ -1,0 +1,202 @@
+//! One crop, one resize and optional explicit RGB conversion on visible pixels.
+use crate::{crop, resize, scale, color, Error};
+use color::{Color, Frame, Matrix, Range, Siting};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Options {
+    pub rect: Option<crop::Rect>,
+    pub size: Option<(usize, usize)>,
+    pub rgb: Option<Color>,
+    pub scalar: bool,
+}
+
+fn number(s: &str) -> Result<usize, Error> {
+    for &b in s.as_bytes() {
+        if b < b'0' || b > b'9' { return Err(Error::Usage("expected decimal pixels")); }
+    }
+    s.parse::<usize>().map_err(|_| Error::Usage("expected decimal pixels"))
+}
+
+pub(crate) fn size(s: &str) -> Result<(usize, usize), Error> {
+    let (w, h) = s.rsplit_once(':').ok_or(Error::Usage("expected width:height"))?;
+    Ok((number(w)?, number(h)?))
+}
+
+pub(crate) fn rect(s: &str) -> Result<crop::Rect, Error> {
+    let msg = "expected x:y:width:height";
+    let (xyw, h) = s.rsplit_once(':').ok_or(Error::Usage(msg))?;
+    let (xy, w) = xyw.rsplit_once(':').ok_or(Error::Usage(msg))?;
+    let (x, y) = size(xy)?;
+    Ok(crop::Rect { x, y, width: number(w)?, height: number(h)? })
+}
+
+pub(crate) fn rgb(s: &str) -> Result<Color, Error> {
+    let msg = "expected -rgb bt601|bt709:limited|full:center|left";
+    let (mr, site) = s.rsplit_once(':').ok_or(Error::Usage(msg))?;
+    let (m, r) = mr.rsplit_once(':').ok_or(Error::Usage(msg))?;
+    let matrix = match m {
+        "bt601" => Matrix::Bt601, "bt709" => Matrix::Bt709, _ => return Err(Error::Usage(msg)),
+    };
+    let range = match r {
+        "limited" => Range::Limited, "full" => Range::Full, _ => return Err(Error::Usage(msg)),
+    };
+    let siting = match site {
+        "center" => Siting::Center, "left" => Siting::Left, _ => return Err(Error::Usage(msg)),
+    };
+    Ok(Color { matrix, range, siting })
+}
+
+#[derive(Drop)]
+pub(crate) struct Pipeline {
+    view: crop::View,
+    pub width: usize,
+    pub height: usize,
+    tag: Option<Frame>,
+    half: bool,
+    yuv: Vec<u8>,
+    rgb: Vec<u8>,
+}
+
+// Compute both storage sizes before allocating either buffer. Limit the CLI
+// to 4096 × 2160 pixels, with either axis up to 4096 to allow portrait frames.
+#[total]
+fn area(w: usize, h: usize) -> Result<usize, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (0 < w) × (w ≤ 4096) × (0 < h) × (h ≤ 4096)
+        × (n ≡ w * h) × (n ≤ 8847360)
+    }
+{
+    if w == 0 || h == 0 { return Err(Error::Usage("expected positive output dimensions")); }
+    if w > 4096 || h > 4096 || w * h > 8847360 {
+        return Err(Error::Unsupported("output exceeds 4096 per axis or 8847360 pixels"));
+    }
+    Ok(w * h)
+}
+
+#[never_panics]
+pub(crate) fn prepare(opt: Options, w: usize, h: usize) -> Result<Pipeline, Error> {
+    let n = area(w, h)?;
+    if w % 2 != 0 || h % 2 != 0 { return Err(Error::Video); }
+    let r = opt.rect.unwrap_or(crop::Rect { x: 0, y: 0, width: w, height: h });
+    let view = crop::view(w, h, [w, w/2, w/2], [n, n/4, n/4], r)
+        .map_err(|_| Error::Usage("crop must fit the visible frame and have an even origin and positive size"))?;
+    let (width, height) = opt.size.unwrap_or((r.width, r.height));
+    let pixels = area(width, height)?;
+    let bytes = resize::size(width, height).map_err(|_| Error::Video)?;
+    let mut tag = None;
+    if let Some(c) = opt.rgb {
+        // Independent plane centers preserve centered 4:2:0 on even axes.
+        if (r.width != width && (matches!(c.siting, Siting::Left) || r.width % 2 != 0 || width % 2 != 0))
+            || (r.height != height && (r.height % 2 != 0 || height % 2 != 0)) {
+            return Err(Error::Usage("RGB resize requires even changed axes and centered horizontal scaling"));
+        }
+        let src = Frame { width: r.width, height: r.height, color: c };
+        tag = Some(src.with_size(width, height).map_err(|_| Error::Video)?);
+    }
+    // All three planes must halve exactly, including both chroma axes.
+    let half = !opt.scalar && width % 2 == 0 && height % 2 == 0
+               && r.width == 2 * width && r.height == 2 * height;
+    let rgb = if tag.is_some() { vec![0; pixels * 3] } else { Vec::new() };
+    Ok(Pipeline { view, width, height, tag, half, yuv: vec![0; bytes], rgb })
+}
+
+// Only expose active source columns to the SIMD kernel, even at nonzero x.
+#[never_panics]
+fn rows(p: crop::Plane, src: &[u8], out: &mut [u8], half: bool) -> Result<(), Error> {
+    if p.width == 0 || p.height == 0 || p.width > 4096 || p.height > 4096 {
+        return Err(Error::Video);
+    }
+    let step = if half { 2 } else { 1 };
+    let cols = p.width / step;
+    let count = p.height / step;
+    if cols * count != out.len() || cols * step != p.width || count * step != p.height {
+        return Err(Error::Video);
+    }
+    for j in 0..count {
+        let a = p.offset(0, j * step).map_err(|_| Error::Video)?;
+        if a > src.len() || p.width > src.len() - a { return Err(Error::Video); }
+        let first = &src[a..a+p.width];
+        let start = j * cols;
+        if start > out.len() || cols > out.len() - start { return Err(Error::Video); }
+        let dest = &mut out[start..start+cols];
+        if half {
+            let b = p.offset(0, j * step + 1).map_err(|_| Error::Video)?;
+            if b > src.len() || p.width > src.len() - b { return Err(Error::Video); }
+            scale::row(first, &src[b..b+p.width], dest, true);
+        } else {
+            dest.copy_from_slice(first);
+        }
+    }
+    Ok(())
+}
+
+impl Pipeline {
+    #[never_panics]
+    pub fn apply(&mut self, data: &[u8]) -> Result<(), Error> {
+        let v = self.view;
+        let n = v.y.bytes;
+        if n > data.len() || data.len() - n != n / 4 * 2 { return Err(Error::Video); }
+        let (y, rest) = data.split_at(n);
+        let (cb, cr) = rest.split_at(n / 4);
+        let (w, h) = (self.width, self.height);
+        let pixels = area(w, h)?;
+        let cw = (w + 1) / 2;
+        let chroma = cw * ((h + 1) / 2);
+        if self.yuv.len() != pixels + 2 * chroma { return Err(Error::Video); }
+        if self.half || (w == v.y.width && h == v.y.height) {
+            let (a, rest) = self.yuv.split_at_mut(pixels);
+            let (b, c) = rest.split_at_mut(chroma);
+            rows(v.y, y, a, self.half)?;
+            rows(v.cb, cb, b, self.half)?;
+            rows(v.cr, cr, c, self.half)?;
+        } else {
+            resize::scale(v, y, cb, cr, w, h, &mut self.yuv).map_err(|_| Error::Video)?;
+        }
+        if let Some(f) = self.tag {
+            let (a, rest) = self.yuv.split_at(pixels);
+            let (b, c) = rest.split_at(chroma);
+            color::to_rgb(f, a, b, c, [w, cw, cw], &mut self.rgb, 3*w)
+                .map_err(|_| Error::Video)?;
+        }
+        Ok(())
+    }
+
+    /// Check the actual write size against the declared pixel format.
+    #[total]
+    pub fn advance(&self, offset: u64, bytes: usize) -> Result<u64, Error>
+        ensures {
+            (end : _) → result ≡ Ok end →
+            (0 < bytes) × (end ≡ offset + bytes) × (end < 2 ^ 63)
+            × (self.now.tag ≡ None → bytes ≡ self.now.width * self.now.height
+                + 2 * ((self.now.width + 1) / 2) * ((self.now.height + 1) / 2))
+            × ((f : _) → self.now.tag ≡ Some f → bytes ≡ 3 * self.now.width * self.now.height)
+        }
+    {
+        let (w, h) = (self.width, self.height);
+        let n = area(w, h)?;
+        let expected = match self.tag {
+            Some(_) => 3 * n,
+            None => n + 2 * ((w + 1) / 2) * ((h + 1) / 2),
+        };
+        if bytes != expected || bytes == 0 { return Err(Error::Video); }
+        if offset > i64::MAX as u64 - bytes as u64 {
+            return Err(Error::Unsupported("video too long"));
+        }
+        Ok(offset + bytes as u64)
+    }
+
+    #[never_panics]
+    pub fn pixels(&self) -> &[u8] {
+        if self.tag.is_some() { self.rgb.as_slice() } else { self.yuv.as_slice() }
+    }
+
+    #[never_panics]
+    pub fn fields(&self) -> String {
+        let Some(f) = self.tag else { return ",\"pix_fmt\":\"yuv420p\"".to_string() };
+        let m = match f.color.matrix { Matrix::Bt601 => "bt601", Matrix::Bt709 => "bt709" };
+        let r = match f.color.range { Range::Limited => "limited", Range::Full => "full" };
+        let s = match f.color.siting { Siting::Center => "center", Siting::Left => "left" };
+        format!(",\"pix_fmt\":\"rgb24\",\"source_matrix\":\"{}\",\"source_range\":\"{}\",\"source_siting\":\"{}\"", m, r, s)
+    }
+}
