@@ -1,0 +1,134 @@
+//! Publish decoded pictures, edited PCM and their exact correspondence together.
+use crate::{access, boxes::Walker, clock::{self, Clock}, decode, extract::{self, Audio},
+            movie, package, packets::Packet, timing, Error};
+use std::fs::{self, File};
+use std::io::Write;
+
+#[derive(Drop)]
+pub(crate) struct Report {
+    file: File,
+    video: u32,
+    audio: Audio,
+    clock: Option<Clock>,
+    duration: Option<u64>,
+    decoded: u64,
+    frames: u64,
+    until: u128,
+    consumed: u128,
+}
+
+impl Report {
+    #[unconfined]
+    #[never_panics]
+    pub fn configure(&mut self, w: &mut Walker, movie: u32, track: &movie::Track) -> Result<(), Error> {
+        let edit = timing::edit(w, track).map_err(|e| match e {
+            timing::Error::Io => Error::Io("cannot read video edits"),
+            timing::Error::UnsupportedEdit => Error::Unsupported("unsupported video edit"),
+            _ => Error::Video,
+        })?;
+        let (delay, origin, length) = match edit {
+            Some(e) => (e.delay, e.start, Some(e.duration)),
+            None => (0, 0, None),
+        };
+        let clock = Clock { movie, video: track.timescale, delay, origin, length };
+        if clock.scale() == 0 { return Err(Error::Video); }
+        self.clock = Some(clock);
+        self.duration = track.duration;
+        Ok(())
+    }
+
+    #[unconfined]
+    #[never_panics]
+    fn line(&mut self, record: String) -> Result<(), Error> {
+        self.file.write_all(record.as_bytes()).map_err(|_| Error::Io("cannot write timeline"))
+    }
+
+    // Cover a contiguous interval, including any part beyond the WAV.
+    // Clipping both absolute endpoints to EOF preserves adjacency.
+    #[unconfined]
+    #[never_panics]
+    fn interval(&mut self, fields: &str, end: u128) -> Result<(), Error> {
+        let start = self.until;
+        let scale = self.clock.ok_or(Error::Video)?.scale();
+        let span = clock::project(start, end, scale, self.audio.rate).ok_or(Error::Video)?;
+        let part = clock::clip(span, self.audio.frames);
+        if part.start != self.consumed { return Err(Error::Video); }
+        let record = format!(
+            "{{{},\"start\":{},\"end\":{},\"audio_start\":{},\"audio_end\":{},\"silence\":{}}}\n",
+            fields, start, end, part.start, part.end, part.silence);
+        self.line(record)?;
+        self.consumed = part.end;
+        self.until = end;
+        Ok(())
+    }
+
+    /// Decode preroll for prediction, but emit only visible intervals.
+    #[unconfined]
+    #[never_panics]
+    pub fn frame(&mut self, source: u64, p: &Packet, c: access::Config, offset: u64,
+                 bytes: usize) -> Result<bool, Error> {
+        let clock = self.clock.ok_or(Error::Video)?;
+        if p.decode != self.decoded { return Err(Error::Video); }
+        self.decoded = p.decode.checked_add(p.duration as u64).ok_or(Error::Video)?;
+        let start = clock.boundary(p.decode, p.offset);
+        let end = clock.boundary(self.decoded, p.offset);
+        if start < self.until { return Err(Error::Unsupported("overlapping video presentation times")); }
+        if end == start { return Ok(false); }
+        if self.frames == 0 {
+            let a = self.audio;
+            let header = format!(
+                "{{\"kind\":\"clock\",\"timescale\":{},\"video\":{},\"audio\":{},\"width\":{},\"height\":{},\"rate\":{},\"channels\":{},\"audio_frames\":{},\"leading_silence\":{}}}\n",
+                clock.scale(), self.video, a.index, c.width, c.height, a.rate, a.channels, a.frames, a.gap);
+            self.line(header)?;
+        }
+        if self.until < start { self.interval("\"kind\":\"gap\"", start)?; }
+        let fields = format!(
+            "\"kind\":\"frame\",\"frame\":{},\"source\":{},\"offset\":{},\"bytes\":{},\"keyframe\":{}",
+            self.frames, source, offset, bytes, p.sync);
+        self.interval(fields.as_str(), end)?;
+        self.frames = self.frames.checked_add(1).ok_or(Error::Video)?;
+        Ok(true)
+    }
+
+    #[unconfined]
+    #[never_panics]
+    pub fn finish(&mut self) -> Result<(), Error> {
+        if self.frames == 0 { return Err(Error::Unsupported("video edit has no visible frames")); }
+        if matches!(self.duration, Some(n) if n != self.decoded) { return Err(Error::Video); }
+        let tail = format!(
+            "{{\"kind\":\"flush\",\"video_end\":{},\"audio_start\":{},\"audio_end\":{}}}\n",
+            self.until, self.consumed, self.audio.frames);
+        self.line(tail)
+    }
+}
+
+#[unconfined]
+fn write(w: &mut Walker, video: u32, audio: u32, dir: &str) -> Result<(), Error> {
+    let mut wave = package::create(format!("{}/audio.wav", dir).as_str())?;
+    let audio = extract::write(w, audio, &mut wave)?;
+    package::finish(wave)?;
+    let file = package::create(format!("{}/timeline.jsonl", dir).as_str())?;
+    let mut report = Report { file, video, audio, clock: None, duration: None, decoded: 0,
+                          frames: 0, until: 0, consumed: 0 };
+    let mut pixels = package::create(format!("{}/video.yuv", dir).as_str())?;
+    decode::write(w, video, &mut pixels, Some(&mut report))?;
+    package::finish(report.file)?;
+    package::finish(pixels)
+}
+
+#[unconfined]
+pub fn run(w: &mut Walker, video: u32, audio: u32, output: &str) -> Result<(), Error> {
+    let dir = package::begin(output)?;
+    let error = match write(w, video, audio, dir.as_str()) {
+        Ok(()) => match package::publish(dir.as_str(), output) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        },
+        Err(e) => e,
+    };
+    for name in ["video.yuv", "audio.wav", "timeline.jsonl"] {
+        let _ = fs::remove_file(format!("{}/{}", dir, name));
+    }
+    let _ = fs::remove_dir(dir);
+    Err(error)
+}

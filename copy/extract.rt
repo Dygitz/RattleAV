@@ -125,9 +125,18 @@ fn clip(p: Plan, base: u64, next: u64) -> Result<(usize, usize), Error>
     Ok(((begin - base) as usize, (end - base) as usize))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Audio {
+    pub index: u32,
+    pub rate: u32,
+    pub channels: usize,
+    pub frames: u64,
+    pub gap: u64,
+}
+
 #[unconfined]
 #[never_panics]
-pub(crate) fn write(w: &mut Walker, index: u32, staged: &mut File) -> Result<(), Error> {
+pub(crate) fn write(w: &mut Walker, index: u32, staged: &mut File) -> Result<Audio, Error> {
     let movie = movie::read(w).map_err(|e| Error::Writer(writer::header_error(e)))?;
     let track = movie.tracks.get(index as usize).ok_or(Error::Usage("stream index out of range"))?;
     if track.handler != movie::SOUN { return Err(Error::Unsupported("select an AAC track")); }
@@ -171,5 +180,5 @@ pub(crate) fn write(w: &mut Walker, index: u32, staged: &mut File) -> Result<(),
     if base != duration { return Err(Error::Audio); }
     let position = staged.seek(SeekFrom::Current(0)).map_err(|_| Error::Io("cannot check WAV length"))?;
     if position != 44 + bytes as u64 { return Err(Error::Audio); }
-    Ok(())
+    Ok(Audio { index, rate, channels, frames: bytes as u64 / (2 * channels) as u64, gap: p.gap })
 }

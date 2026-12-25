@@ -31,6 +31,8 @@ mod books;
 mod spectral;
 mod synthesis;
 mod extract;
+mod clock;
+mod sync;
 
 ghost { from Rattle.std.specs.System.Linux use ends_at_first_zero };
 
@@ -54,6 +56,8 @@ Usage: rattleav -i INPUT -map 0:N -c pcm_s16le OUTPUT\n\
 Extract one MP4 AAC-LC stream to PCM16 WAV with gapless edits.\n\
 Usage: rattleav -i INPUT -c pcm_s16le OUTPUT\n\
 Decode 16-bit mono or stereo FLAC with constant or verbatim subframes to WAV.\n\
+Usage: rattleav -i INPUT -map 0:V -map 0:A -f sync DIRECTORY\n\
+Extract video.yuv, audio.wav and timeline.jsonl together on a common clock.\n\
 Usage: rattleav -i INPUT -c copy -f hls DIRECTORY\n\
 Package fragmented H.264 video with optional AAC-LC audio as local HLS.\n\
 OUTPUT or DIRECTORY must be new. Use ./ before a filename starting with a dash.\n\
@@ -80,7 +84,7 @@ enum Error {
 }
 
 #[derive(Drop)]
-enum Mode { Copy(Vec<u32>), Trim(u64, u64), Join(String), Raw(u32), Aac(u32), Pcm, Hls }
+enum Mode { Copy(Vec<u32>), Trim(u64, u64), Join(String), Raw(u32), Aac(u32), Pcm, Hls, Sync(u32, u32) }
 
 #[derive(Drop)]
 struct Arguments {
@@ -188,6 +192,17 @@ fn options() -> Result<Option<Arguments>, Error> {
         flag = args.next().ok_or(Error::Usage("missing -c CODEC"))?;
     }
     let codec = args.next().ok_or(Error::Usage("missing codec"))?;
+    if flag == "-f" && codec == "sync" {
+        if indices.len() != 2 || indices[0] == indices[1] {
+            return Err(Error::Usage("sync requires distinct video and audio maps, in that order"));
+        }
+        let dir = args.next().ok_or(Error::Usage("missing sync directory"))?;
+        if args.next().is_some() { return Err(Error::Usage("unexpected argument after directory")); }
+        local(input.as_str())?;
+        let output = dir.trim_end_matches('/').to_string();
+        local(output.as_str())?;
+        return Ok(Some(Arguments { input, output, mode: Mode::Sync(indices[0], indices[1]) }));
+    }
     if flag == "-c" && codec == "rawvideo" {
         if indices.len() != 1 { return Err(Error::Usage("rawvideo requires one -map 0:N")); }
         let output = args.next().ok_or(Error::Usage("missing video output"))?;
@@ -313,6 +328,9 @@ fn run(input: &str, output: &str, mode: Mode) -> Result<(), Error> {
     }
     if let Mode::Pcm = mode { return convert_flac(file, len, output); }
     let mut walker = Walker::new(file).map_err(|_| Error::Io("cannot determine input size"))?;
+    if let Mode::Sync(video, audio) = mode {
+        return sync::run(&mut walker, video, audio, output);
+    }
     if let Mode::Aac(index) = mode {
         let mut staged = stage(output)?;
         extract::write(&mut walker, index, &mut staged)?;
@@ -320,7 +338,7 @@ fn run(input: &str, output: &str, mode: Mode) -> Result<(), Error> {
     }
     if let Mode::Raw(index) = mode {
         let mut staged = stage(output)?;
-        decode::write(&mut walker, index, &mut staged)?;
+        decode::write(&mut walker, index, &mut staged, None)?;
         return publish(&staged, output);
     }
     if let Mode::Hls = mode { return package::run(&mut walker, output); }

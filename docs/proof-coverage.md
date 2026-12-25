@@ -74,6 +74,17 @@ silence, both channels when present and the RIFF size limit. The WAV writer
 proves that the header matches the specified PCM parameters. [CLI tests](../tests/test_extract.py)
 check complete audio, trimmed output, edit rounding and failed publication.
 
+## Synchronized extraction
+
+For the [shared clock](sync.md), `project` proves that the two rounded
+PCM boundaries are ordered, each within half a sample of the exact value,
+and the duration error is strictly below one sample. `clip` bounds the
+range to the WAV length and accounts for every remaining frame as silence.
+The [clock tests](../tests/clock/check.py) cover long runs and extreme
+timescales. Parsing and applying edits, matching decoded flashes to audio
+peaks, writing the index and publishing the directory are checked by
+[extraction tests](../tests/test_sync.py).
+
 ## Fragmented MP4
 
 The [fragment reader](fragments.md) proves signed offset arithmetic, the

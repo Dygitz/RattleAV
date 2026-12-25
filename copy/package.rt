@@ -6,15 +6,15 @@ use std::os::fd::AsRawFd;
 use std::os::linux;
 
 #[unconfined]
-fn create(path: &str) -> Result<File, Error> {
+pub(crate) fn create(path: &str) -> Result<File, Error> {
     OpenOptions::new().write(true).create_new(true).open(path)
-        .map_err(|_| Error::Io("cannot create HLS file"))
+        .map_err(|_| Error::Io("cannot create output file"))
 }
 
 #[unconfined]
-fn finish(file: File) -> Result<(), Error> {
+pub(crate) fn finish(file: File) -> Result<(), Error> {
     if linux::fsync(file.as_raw_fd().cast_unsigned()) != 0 {
-        return Err(Error::Io("cannot sync HLS file"));
+        return Err(Error::Io("cannot sync output file"));
     }
     Ok(())
 }
@@ -48,25 +48,44 @@ fn write(w: &mut Walker, plan: &hls::Plan, dir: &str) -> Result<(), Error> {
 }
 
 #[unconfined]
-pub fn run(w: &mut Walker, output: &str) -> Result<(), Error> {
-    let plan = hls::plan(w).map_err(Error::Hls)?;
+pub(crate) fn begin(output: &str) -> Result<String, Error> {
     let dir = format!("{}.rattleav-{}", output, std::process::id());
     let source = format!("{}\0", dir);
     let target = format!("{}\0", output);
     let src = source.as_bytes();
     let dst = target.as_bytes();
     if src.len() > 4096 || dst.len() > 4096 || !terminated(src) || !terminated(dst) {
-        return Err(Error::Io("invalid HLS output path"));
+        return Err(Error::Io("invalid output path"));
     }
     if linux::mkdirat(AT_FDCWD, src, 0o700) != 0 {
-        return Err(Error::Io("cannot create private HLS directory"));
+        return Err(Error::Io("cannot create private output directory"));
     }
+    Ok(dir)
+}
+
+#[unconfined]
+pub(crate) fn publish(dir: &str, output: &str) -> Result<(), Error> {
+    let source = format!("{}\0", dir);
+    let target = format!("{}\0", output);
+    let src = source.as_bytes();
+    let dst = target.as_bytes();
+    if src.len() > 4096 || dst.len() > 4096 || !terminated(src) || !terminated(dst) {
+        return Err(Error::Io("invalid output path"));
+    }
+    // RENAME_NOREPLACE also protects an empty directory created by a racing writer.
+    if linux::renameat2(AT_FDCWD, src, AT_FDCWD, dst, 1) == 0 { return Ok(()); }
+    Err(Error::Io("cannot publish directory without replacement"))
+}
+
+#[unconfined]
+pub fn run(w: &mut Walker, output: &str) -> Result<(), Error> {
+    let plan = hls::plan(w).map_err(Error::Hls)?;
+    let dir = begin(output)?;
     let error = match write(w, &plan, dir.as_str()) {
-        Ok(()) => {
-            // RENAME_NOREPLACE also protects an empty directory created by a racing writer.
-            if linux::renameat2(AT_FDCWD, src, AT_FDCWD, dst, 1) == 0 { return Ok(()); }
-            Error::Io("cannot publish HLS directory without replacement")
-        }
+        Ok(()) => match publish(dir.as_str(), output) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        },
         Err(e) => e,
     };
     // Only remove known names from the private directory we just created.
