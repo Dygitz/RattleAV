@@ -95,7 +95,7 @@ pub fn read(w: &mut Walker) -> Result<Clip, Error> {
 pub fn new() -> Sequence {
     Sequence {
         plan: writer::empty(),
-        timeline: Timeline { deltas: Vec::new(), sync: Vec::new(), ticks: 0 },
+        timeline: Timeline { deltas: Vec::new(), sync: Vec::new(), ticks: 0, description: None },
     }
 }
 

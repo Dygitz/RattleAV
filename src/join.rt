@@ -1,0 +1,61 @@
+//! Append two complete, compatible AVC tracks on one decode clock.
+use crate::{edit, writer};
+use crate::boxes::Walker;
+use writer::{Error, Plan, required, box_error};
+
+// Include the movie and track matrices and the fixed-point display dimensions,
+// plus video graphics mode and color values from the media header.
+// Header versions move the matrix by twelve bytes (three widened fields).
+#[unconfined]
+#[never_panics]
+fn display(w: &mut Walker, clip: &edit::Clip) -> Result<[u8; 92], Error> {
+    let mut result = [0u8; 92];
+    let mut version = [0u8; 1];
+    let movie = required(w, clip.moov, 0x6d766864)?;
+    w.read_at(movie, 0, &mut version).map_err(box_error)?;
+    let start = if version[0] == 1 { 48 } else { 36 };
+    w.read_at(movie, start, &mut result[..36]).map_err(box_error)?;
+    let track = required(w, clip.track.trak, 0x746b6864)?;
+    w.read_at(track, 0, &mut version).map_err(box_error)?;
+    let start = if version[0] == 1 { 52 } else { 40 };
+    w.read_at(track, start, &mut result[36..80]).map_err(box_error)?;
+    let minf = required(w, clip.track.mdia, 0x6d696e66)?;
+    let vmhd = writer::media_header(w, minf, true)?;
+    w.read_at(vmhd, 0, &mut result[80..]).map_err(box_error)?;
+    Ok(result)
+}
+
+// Only combine raw ticks after checking both media clocks. A single rounding
+// to the movie clock happens in edit::finish after the two sequences meet.
+#[total]
+fn combined(a: u64, b: u64, rate: u32, other: u32) -> Result<u64, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        (rate ≡ other) × (0 < rate) × (0 < a) × (a < n) × (n ≡ a + b)
+    }
+{
+    if a == 0 || b == 0 || rate == 0 || rate != other { return Err(Error::Unsupported); }
+    a.checked_add(b).ok_or(Error::Unsupported)
+}
+
+#[unconfined]
+#[never_panics]
+pub fn plan(first: &mut Walker, second: &mut Walker) -> Result<(Plan, usize), Error> {
+    let a = edit::read(first)?;
+    let b = edit::read(second)?;
+    let total = combined(a.duration, b.duration, a.track.timescale, b.track.timescale)?;
+    if display(first, &a)? != display(second, &b)? { return Err(Error::Unsupported); }
+    let desc = writer::join_description(first, &a.track)?;
+    if desc != writer::join_description(second, &b.track)? { return Err(Error::Unsupported); }
+
+    let mut seq = edit::new();
+    edit::append(first, &a, &mut seq, 0, a.duration)?;
+    let split = seq.timeline.deltas.len();
+    if split == 0 || seq.timeline.ticks != a.duration { return Err(Error::Malformed); }
+    edit::append(second, &b, &mut seq, 0, b.duration)?;
+    if split >= seq.timeline.deltas.len() || seq.timeline.ticks != total {
+        return Err(Error::Malformed);
+    }
+    seq.timeline.description = Some(desc);
+    Ok((edit::finish(first, &a, seq)?, split))
+}

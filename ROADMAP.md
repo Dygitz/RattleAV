@@ -9,8 +9,10 @@ track completion. These are targets without fixed dates.
 ## Available today
 
 Build the [two commands](README.md#try-it) on x86-64 Linux. Inspect MP4
-or [WebM](docs/webm.md) metadata, [copy MP4 tracks](docs/copy.md),
-[package fragmented video](docs/hls.md) or [convert supported FLAC](docs/flac.md).
+or [WebM](docs/webm.md) metadata, [select and copy MP4 tracks](docs/copy.md),
+[trim](docs/trim.md) or [join](docs/join.md) compatible video clips,
+[package fragmented H.264 and AAC as HLS](docs/hls.md) or
+[convert supported FLAC](docs/flac.md).
 The [intra decoder](docs/intra.md) and [encoder](docs/encoder.md) handle
 individual pictures. See the [proof map](docs/proof-coverage.md) for the
 boundary between verified properties and reference tests.
