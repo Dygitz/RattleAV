@@ -340,6 +340,7 @@ pub(crate) struct Timeline {
     pub deltas: Vec<u32>,
     pub sync: Vec<u32>,
     pub ticks: u64,
+    pub description: Option<Vec<u8>>,
 }
 
 #[never_panics]
@@ -380,6 +381,20 @@ pub(crate) fn edited(w: &mut Walker, moov: Span, track: &movie::Track,
 
 #[unconfined]
 #[never_panics]
+pub(crate) fn media_header(w: &mut Walker, minf: Span, video: bool) -> Result<Span, Error> {
+    let tag = if video { 0x766d6864 } else { 0x736d6864 };
+    reject(w, minf, if video { 0x736d6864 } else { 0x766d6864 })?;
+    let media = required(w, minf, tag)?;
+    let mut full = [0u8; 4];
+    w.read_at(media, 0, &mut full).map_err(box_error)?;
+    let width = if video { 12 } else { 8 };
+    if media.end - media.start != width { return Err(Error::Malformed); }
+    if u32::from_be_bytes(full) != (if video { 1 } else { 0 }) { return Err(Error::Unsupported); }
+    Ok(media)
+}
+
+#[unconfined]
+#[never_panics]
 fn track_boxes(w: &mut Walker, out: &mut Vec<u8>, track: &movie::Track,
                samples: &[Placement], wide: bool, edit: Option<(&Timeline, u64)>) -> Result<(), Error> {
     let minf = required(w, track.mdia, 0x6d696e66)?;
@@ -408,20 +423,22 @@ fn track_boxes(w: &mut Walker, out: &mut Vec<u8>, track: &movie::Track,
     let info = begin(out, 0x6d696e66)?;
     let video = track.handler == movie::VIDE;
     let tag = if video { 0x766d6864 } else { 0x736d6864 }; // vmhd or smhd
-    reject(w, minf, if video { 0x736d6864 } else { 0x766d6864 })?;
-    let media = required(w, minf, tag)?;
-    let mut full = [0u8; 4];
-    w.read_at(media, 0, &mut full).map_err(box_error)?;
-    let width = if video { 12 } else { 8 };
-    if media.end - media.start != width { return Err(Error::Malformed); }
-    if u32::from_be_bytes(full) != (if video { 1 } else { 0 }) { return Err(Error::Unsupported); }
+    let media = media_header(w, minf, video)?;
     leaf(w, out, tag, media)?;
     let dinf = required(w, minf, 0x64696e66)?;
     let d = begin(out, 0x64696e66)?;
     keep(w, out, dinf, 0x64726566)?; // dref
     finish(out, d)?;
     let table = begin(out, 0x7374626c)?;
-    keep(w, out, stbl, 0x73747364)?; // stsd
+    if let Some((time, _)) = edit {
+        if let Some(desc) = &time.description {
+            append(out, desc)?;
+        } else {
+            keep(w, out, stbl, 0x73747364)?;
+        }
+    } else {
+        keep(w, out, stbl, 0x73747364)?;
+    }
     if let Some((time, _)) = edit {
         rewritten(out, time, samples.len())?;
     } else {
@@ -602,10 +619,60 @@ fn payload(w: &mut Walker, file: &mut File, p: Placement, buffer: &mut [u8]) -> 
     Ok(())
 }
 
+// Compare the exact AVC entry and all of its extensions except the optional
+// per-file bitrate estimate. Emit that same normalized description in the join.
+#[unconfined]
+#[never_panics]
+pub(crate) fn join_description(w: &mut Walker, track: &movie::Track) -> Result<Vec<u8>, Error> {
+    let minf = required(w, track.mdia, 0x6d696e66)?;
+    let stbl = required(w, minf, 0x7374626c)?;
+    let stsd = required(w, stbl, 0x73747364)?;
+    if stsd.end <= stsd.start || stsd.end - stsd.start > 1048576 {
+        return Err(Error::Unsupported);
+    }
+    let entries = Span { start: stsd.start.checked_add(8).ok_or(Error::Malformed)?, ..stsd };
+    let avc = required(w, entries, 0x61766331)?;
+    let mut fields = [0u8; 78];
+    w.read_at(avc, 0, &mut fields).map_err(box_error)?;
+    let children = Span { start: avc.start.checked_add(78).ok_or(Error::Malformed)?, ..avc };
+    let mut out = Vec::new();
+    let table = begin(&mut out, 0x73747364)?;
+    word(&mut out, 0)?;
+    word(&mut out, 1)?;
+    let entry = begin(&mut out, 0x61766331)?;
+    append(&mut out, &fields)?;
+    let mut at = children.start;
+    let mut bitrate = false;
+    while at < children.end {
+        let h = w.next(children, at).map_err(box_error)?;
+        if h.kind == 0x62747274 {
+            if bitrate || h.body.end - h.body.start != 12 { return Err(Error::Malformed); }
+            bitrate = true;
+        } else {
+            leaf(w, &mut out, h.kind, h.body)?;
+        }
+        at = h.body.end;
+    }
+    finish(&mut out, entry)?;
+    finish(&mut out, table)?;
+    Ok(out)
+}
+
 /// The output must be a new, empty file. Publish only after a successful write.
 #[unconfined]
 #[never_panics]
 pub fn write(w: &mut Walker, plan: &Plan, file: &mut File) -> Result<(), Error> {
+    write_parts(w, None, plan.samples.len(), plan, file)
+}
+
+/// The first split samples come from the first input, the rest from the second.
+#[unconfined]
+#[never_panics]
+pub(crate) fn write_parts(w: &mut Walker, second: Option<&mut Walker>, split: usize,
+                          plan: &Plan, file: &mut File) -> Result<(), Error> {
+    if split > plan.samples.len() || second.is_none() && split != plan.samples.len() {
+        return Err(Error::Malformed);
+    }
     if file.metadata().map_err(|_| Error::Io)?.len() != 0 ||
         file.seek(SeekFrom::Current(0)).map_err(|_| Error::Io)? != 0 {
         return Err(Error::Io);
@@ -616,10 +683,17 @@ pub fn write(w: &mut Walker, plan: &Plan, file: &mut File) -> Result<(), Error> 
     file.write_all(&size.to_be_bytes()).map_err(|_| Error::Io)?;
     let mut buffer = [0u8; 65536];
     let mut cursor = FIRST;
-    for sample in &plan.samples {
+    for sample in &plan.samples[..split] {
         if cursor != sample.start { return Err(Error::Malformed); }
         payload(w, file, *sample, &mut buffer)?;
         cursor = sample.end;
+    }
+    if let Some(other) = second {
+        for sample in &plan.samples[split..] {
+            if cursor != sample.start { return Err(Error::Malformed); }
+            payload(other, file, *sample, &mut buffer)?;
+            cursor = sample.end;
+        }
     }
     if cursor != plan.end { return Err(Error::Malformed); }
     file.write_all(&plan.moov).map_err(|_| Error::Io)?;

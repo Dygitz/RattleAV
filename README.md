@@ -47,6 +47,14 @@ python3 -B fixtures/roundtrip.py input.mp4 output.mp4
 build/rattleav -i input.mp4 -ss 1 -to 2.36 -c copy clip.mp4
 ```
 
+## Join two videos
+
+[Join compatible clips](docs/join.md) with one H.264 track each. Both must start with a sync IDR picture and use the same media clock, display settings and decoder configuration.
+
+```sh
+build/rattleav -i first.mp4 -concat second.mp4 -c copy joined.mp4
+```
+
 ## Package local HLS
 
 ```sh

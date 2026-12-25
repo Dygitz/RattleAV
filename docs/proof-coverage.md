@@ -150,6 +150,11 @@ to the movie clock. [Trim tests](../tests/test_trim.py) compare the selected
 packet sequence and decoded frames. [Trim limits](trim.md) describe the
 slice prefix checks and the assumption of valid compressed pictures.
 
+The [join planner](../src/join.rt) proves that the media clocks match and
+the combined tick count is the exact sum of both durations on success.
+[Join tests](../tests/test_join.py) check the switch between inputs, frame
+order, timing, and the [compatibility rules](join.md).
+
 ## Stream copy and sample order
 
 The [round-trip theorem](../tests/writer/specs/Lib.antt) proves that reading
