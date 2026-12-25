@@ -1,0 +1,266 @@
+//! Encode one 4:2:0 picture as a self-contained Annex B IDR.
+use crate::{intra, avc::Error};
+
+#[derive(Clone, Copy)]
+pub enum Mode { Pcm, Adaptive }
+
+#[derive(Drop)]
+struct Bits {
+    rbsp: Vec<u8>,
+    current: u8,
+    used: u8,
+}
+
+impl Bits {
+    #[never_panics]
+    fn new() -> Bits { Bits { rbsp: Vec::new(), current: 0, used: 0 } }
+
+    #[never_panics]
+    fn bit(&mut self, value: bool) {
+        self.current = (self.current << 1) | (value as u8);
+        self.used = self.used.saturating_add(1);
+        if self.used == 8 {
+            self.rbsp.push(self.current);
+            self.used = 0;
+            self.current = 0;
+        }
+    }
+
+    #[never_panics]
+    fn bits(&mut self, value: u16, width: u32) {
+        let mut n = width.min(16);
+        while n > 0 && n <= 16 {
+            n -= 1;
+            self.bit((value >> n) & 1 != 0);
+        }
+    }
+
+    // All syntax elements here are at most 43.
+    #[never_panics]
+    fn ue(&mut self, value: u8) {
+        let code = value as u16 + 1;
+        let n = 16 - code.leading_zeros();
+        self.bits(0, n - 1);
+        self.bits(code, n);
+    }
+
+    #[never_panics]
+    fn align(&mut self) {
+        if self.used > 0 && self.used < 8 {
+            self.rbsp.push(self.current << (8 - self.used));
+            self.current = 0;
+            self.used = 0;
+        }
+    }
+
+    #[never_panics]
+    fn nal(&mut self, output: &mut Vec<u8>, header: u8) {
+        self.bit(true);
+        self.align();
+        output.extend_from_slice(&[0, 0, 0, 1, header]);
+        let mut zeros = 0u8;
+        for &byte in &self.rbsp {
+            if zeros == 2 && byte <= 3 {
+                output.push(3);
+                zeros = 0;
+            }
+            output.push(byte);
+            zeros = if byte == 0 { zeros.saturating_add(1) } else { 0 };
+        }
+    }
+}
+
+#[never_panics]
+fn headers(out: &mut Vec<u8>, cols: u8, rows: u8)
+    requires { (0 < cols) × (0 < rows) }
+{
+    let mut s = Bits::new();
+    s.bits(0x42c0, 16); // Constrained Baseline
+    s.bits(10, 8);
+    s.ue(0); s.ue(0); s.ue(2); s.ue(1);
+    s.bit(false);
+    s.ue(cols - 1); s.ue(rows - 1);
+    s.bits(12, 4); // progressive, direct inference, no crop or VUI
+    s.nal(out, 0x67);
+    let mut p = Bits::new();
+    p.ue(0); p.ue(0); p.bits(0, 2);
+    p.ue(0); p.ue(0); p.ue(0); p.bits(0, 3);
+    p.ue(43); // se(+22), so initial QP = 48
+    p.ue(0); p.ue(0); p.bits(4, 3);
+    p.nal(out, 0x68);
+}
+
+// At QP 48 a single DC coefficient of either sign changes every prediction
+// by ten. Compare twice the sum with 256 times each adjacent midpoint pair.
+// Strict inequalities keep ties at the zero coefficient.
+#[total]
+fn quantize(sum: u16, p: u8) -> (u8, u8)
+    ensures {
+        ((p + (p - 10)) * 128 > sum → (result.0 ≡ p - 10) × (result.1 ≡ 2))
+        × (p ≤ 245 → (2 * p + 10) * 128 < sum → (result.0 ≡ p + 10) × (result.1 ≡ 1))
+        × (245 < p → (p + 255) * 128 < sum → (result.0 ≡ 255) × (result.1 ≡ 1))
+        × ((p + (p - 10)) * 128 ≤ sum → p ≤ 245 → sum ≤ (2 * p + 10) * 128 →
+           (result.0 ≡ p) × (result.1 ≡ 0))
+        × ((p + (p - 10)) * 128 ≤ sum → 245 < p → sum ≤ (p + 255) * 128 →
+           (result.0 ≡ p) × (result.1 ≡ 0))
+        × (result.1 ≤ 2)
+    }
+{
+    let low = p.saturating_sub(10);
+    let high = p.saturating_add(10);
+    if sum < (p as u16 + low as u16) * 128 { (low, 2) }
+    else if sum > (p as u16 + high as u16) * 128 { (high, 1) }
+    else { (p, 0) }
+}
+
+#[total]
+fn four(a: u8, b: u8, c: u8, d: u8) -> u16
+    ensures { (result ≡ a + b + c + d) × (result ≤ 1020) }
+{
+    (a as u16 + d as u16) + (b as u16 + c as u16)
+}
+
+// DC output of the separable 4x4 integer transform. Fold the constant
+// predictor into the decision thresholds instead of centering each input.
+#[total]
+fn dc4(a: u16, b: u16, c: u16, d: u16) -> u16
+    requires { (a ≤ 1020) × (b ≤ 1020) × (c ≤ 1020) × (d ≤ 1020) }
+    ensures { (result ≡ a + b + c + d) × (result ≤ 4080) }
+{
+    (a + d) + (b + c)
+}
+
+#[never_panics]
+fn transform(y: &[u8], stride: usize, start: usize) -> Result<u16, Error> {
+    if stride > 128 || start > 16384 { return Err(Error::Malformed); }
+    let mut sum = 0u16;
+    for j in 0..4 {
+        for i in 0..4 {
+            let mut rows = [0u16; 4];
+            for r in 0..4 {
+                let k = start + (4 * j + r) * stride + 4 * i;
+                if k + 4 > y.len() { return Err(Error::Malformed); }
+                rows[r] = four(y[k], y[k + 1], y[k + 2], y[k + 3]);
+            }
+            let [a, b, c, d] = rows;
+            if a > 1020 || b > 1020 || c > 1020 || d > 1020 { return Err(Error::Malformed); }
+            sum = sum.checked_add(dc4(a, b, c, d)).ok_or(Error::Malformed)?;
+        }
+    }
+    Ok(sum)
+}
+
+// Work on a copy initialized from the source. A PCM block needs no update.
+// The DC predictor reads only earlier, already reconstructed edges.
+#[never_panics]
+fn predict(y: &mut [u8], cb: &mut [u8], cr: &mut [u8], w: usize, x: usize, z: usize)
+    -> Result<Option<u8>, Error>
+{
+    if w > 128 || x > 112 || z > 112 { return Err(Error::Malformed); }
+    let p = intra::dc(y, w, x, z, 0, 0, true)?;
+    let (value, coeff) = quantize(transform(y, w, z * w + x)?, p);
+    let mut means = [0u8; 8];
+    for i in 0..4 {
+        let dx = (i % 2) * 4;
+        let dy = (i / 2) * 4;
+        means[i] = intra::dc(cb, w / 2, x / 2, z / 2, dx, dy, false)?;
+        means[i + 4] = intra::dc(cr, w / 2, x / 2, z / 2, dx, dy, false)?;
+    }
+    // First check the complete block. Do not change any samples on fallback.
+    for write in [false, true] {
+        for j in 0..16 {
+            for i in 0..16 {
+                let v = y.get_mut((z + j) * w + x + i).ok_or(Error::Malformed)?;
+                if (*v).abs_diff(value) > 8 { return Ok(None); }
+                if write { *v = value; }
+            }
+        }
+        for j in 0..8 {
+            for i in 0..8 {
+                let m = j / 4 * 2 + i / 4;
+                let k = (z / 2 + j) * (w / 2) + x / 2 + i;
+                let a = cb.get_mut(k).ok_or(Error::Malformed)?;
+                let b = cr.get_mut(k).ok_or(Error::Malformed)?;
+                if (*a).abs_diff(means[m]) > 8 || (*b).abs_diff(means[m + 4]) > 8 {
+                    return Ok(None);
+                }
+                if write { *a = means[m]; *b = means[m + 4]; }
+            }
+        }
+    }
+    Ok(Some(coeff))
+}
+
+#[never_panics]
+fn pcm(out: &mut Vec<u8>, plane: &[u8], stride: usize, col: usize, row: usize, side: usize)
+    -> Result<(), Error>
+{
+    if stride > 128 || col >= 8 || row >= 8 || side > 16 { return Err(Error::Malformed); }
+    for j in 0..side {
+        let start = (row * side + j) * stride + col * side;
+        if start + side > plane.len() { return Err(Error::Malformed); }
+        out.extend_from_slice(&plane[start..start + side]);
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn predicted(b: &mut Bits, coeff: u8, wide: bool) {
+    b.ue(3); b.ue(0); b.ue(0); // luma DC, chroma DC and mb_qp_delta
+    if coeff == 0 {
+        if wide { b.bits(3, 6); } else { b.bit(true); }
+    } else {
+        b.bits(1, if wide { 6 } else { 2 });
+        b.bit(coeff == 2);
+        b.bit(true); // total_zeros = 0
+    }
+}
+
+#[never_panics]
+pub fn encode(input: &[u8], width: usize, height: usize, mode: Mode) -> Result<Vec<u8>, Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (0 < width) × (width ≤ 128) × (0 < height) × (height ≤ 128)
+        × (width % 16 ≡ 0) × (height % 16 ≡ 0)
+        × (length input.now ≡ width * height + width * height / 2)
+        × (length v ≤ 65536)
+    }
+{
+    if width == 0 || height == 0 || width > 128 || height > 128
+        || width % 16 != 0 || height % 16 != 0 { return Err(Error::Unsupported); }
+    let cols = width / 16;
+    let rows = height / 16;
+    let n = width * height;
+    if input.len() != n + n / 2 { return Err(Error::Malformed); }
+    let mut out = Vec::new();
+    headers(&mut out, cols as u8, rows as u8);
+    let mut b = Bits::new();
+    b.ue(0); b.ue(7); b.ue(0); b.bits(0, 4); // first MB, I slice, PPS, frame number
+    b.ue(0); b.bits(0, 2); b.ue(0); b.ue(1); // IDR, flags, QP delta, no deblocking
+    let mut recon = input.to_vec();
+    let (y, chroma) = recon.split_at_mut(n);
+    let (cb, cr) = chroma.split_at_mut(n / 4);
+    let mut raw = [false; 64];
+    for row in 0..rows {
+        for col in 0..cols {
+            let k = row * cols + col;
+            let choice = match mode {
+                Mode::Pcm => None,
+                Mode::Adaptive => predict(y, cb, cr, width, col * 16, row * 16)?,
+            };
+            if let Some(coeff) = choice {
+                let wide = (col > 0 && k > 0 && raw[k - 1]) || (row > 0 && k >= cols && raw[k - cols]);
+                predicted(&mut b, coeff, wide);
+            } else {
+                raw[k] = true;
+                b.ue(25); b.align();
+                pcm(&mut b.rbsp, y, width, col, row, 16)?;
+                pcm(&mut b.rbsp, cb, width / 2, col, row, 8)?;
+                pcm(&mut b.rbsp, cr, width / 2, col, row, 8)?;
+            }
+        }
+    }
+    b.nal(&mut out, 0x65);
+    if out.len() > intra::LIMIT { return Err(Error::Unsupported); }
+    Ok(out)
+}
