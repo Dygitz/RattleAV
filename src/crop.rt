@@ -1,0 +1,132 @@
+//! Zero-copy, 8-bit planar 4:2:0 views. Offsets are relative to the original planes.
+ghost { from native.List use get_or };
+use crate::layout::{self, Error, Pixel};
+
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Plane {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct View {
+    pub source_width: usize,
+    pub source_height: usize,
+    pub y: Plane,
+    pub cb: Plane,
+    pub cr: Plane,
+}
+
+#[total]
+fn plane(width: usize, height: usize, stride: usize, bytes: usize, r: Rect)
+    -> Result<Plane, Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (p.x ≡ r.x) × (p.y ≡ r.y) × (p.width ≡ r.width) × (p.height ≡ r.height)
+        × (p.stride ≡ stride) × (p.bytes ≡ bytes)
+        × (0 < p.width) × (0 < p.height)
+        × (p.x + p.width ≤ width) × (p.y + p.height ≤ height)
+        × (width ≤ stride) × (height * stride ≤ bytes)
+    }
+{
+    let _ = layout::packed(width, height, stride, Pixel::Gray8, bytes)?;
+    if r.width == 0 || r.height == 0 { return Err(Error::Empty); }
+    if r.x >= width || r.width > width - r.x || r.y >= height || r.height > height - r.y {
+        return Err(Error::Outside);
+    }
+    Ok(Plane { x: r.x, y: r.y, width: r.width, height: r.height, stride, bytes })
+}
+
+#[total]
+fn half(n: usize) -> usize
+    ensures { result ≡ (n + 1) / 2 }
+{
+    n / 2 + n % 2
+}
+
+/// An even origin preserves chroma phase. Partial final chroma cells are allowed.
+#[total]
+pub fn view(width: usize, height: usize, strides: [usize; 3], bytes: [usize; 3], rect: Rect)
+    -> Result<View, Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (v.source_width ≡ width) × (v.source_height ≡ height)
+        × (v.y.x ≡ rect.x) × (v.y.y ≡ rect.y)
+        × (v.y.width ≡ rect.width) × (v.y.height ≡ rect.height)
+        × (0 < rect.width) × (0 < rect.height)
+        × (rect.x + rect.width ≤ width) × (rect.y + rect.height ≤ height)
+        × (2 * v.cb.x ≡ rect.x) × (2 * v.cb.y ≡ rect.y)
+        × (v.cb.width ≡ (rect.width + 1) / 2) × (v.cb.height ≡ (rect.height + 1) / 2)
+        × (v.cr.x ≡ v.cb.x) × (v.cr.y ≡ v.cb.y)
+        × (v.cr.width ≡ v.cb.width) × (v.cr.height ≡ v.cb.height)
+        × (v.cb.x + v.cb.width ≤ (width + 1) / 2)
+        × (v.cb.y + v.cb.height ≤ (height + 1) / 2)
+        × (v.y.stride ≡ get_or strides 0 0) × (v.y.bytes ≡ get_or bytes 0 0)
+        × (v.cb.stride ≡ get_or strides 1 0) × (v.cb.bytes ≡ get_or bytes 1 0)
+        × (v.cr.stride ≡ get_or strides 2 0) × (v.cr.bytes ≡ get_or bytes 2 0)
+        × (width ≤ v.y.stride) × (height * v.y.stride ≤ v.y.bytes)
+        × ((width + 1) / 2 ≤ v.cb.stride) × ((height + 1) / 2 * v.cb.stride ≤ v.cb.bytes)
+        × ((width + 1) / 2 ≤ v.cr.stride) × ((height + 1) / 2 * v.cr.stride ≤ v.cr.bytes)
+    }
+{
+    if rect.x % 2 != 0 || rect.y % 2 != 0 { return Err(Error::Outside); }
+    let y = plane(width, height, strides[0], bytes[0], rect)?;
+    let c = Rect { x: rect.x / 2, y: rect.y / 2, width: half(rect.width), height: half(rect.height) };
+    let (w, h) = (half(width), half(height));
+    let cb = plane(w, h, strides[1], bytes[1], c)?;
+    let cr = plane(w, h, strides[2], bytes[2], c)?;
+    Ok(View { source_width: width, source_height: height, y, cb, cr })
+}
+
+impl Plane {
+    /// Translate a local coordinate without treating a cropped row as a full stride.
+    #[total]
+    pub fn offset(&self, x: usize, y: usize) -> Result<usize, Error>
+        ensures {
+            (n : _) → result ≡ Ok n →
+            (x < self.now.width) × (y < self.now.height)
+            × (self.now.x + x < self.now.stride) × (n < self.now.bytes)
+            × (n ≡ (self.now.y + y) * self.now.stride + self.now.x + x)
+        }
+    {
+        if x >= self.width || y >= self.height { return Err(Error::Outside); }
+        let row = self.y.checked_add(y).ok_or(Error::Overflow)?;
+        let col = self.x.checked_add(x).ok_or(Error::Overflow)?;
+        if col >= self.stride { return Err(Error::Outside); }
+        let n = row as u128 * self.stride as u128 + col as u128;
+        if n >= self.bytes as u128 { return Err(Error::ShortBuffer); }
+        Ok(n as usize)
+    }
+
+    #[total]
+    fn same(&self, other: Plane) -> bool {
+        self.x == other.x && self.y == other.y && self.width == other.width
+            && self.height == other.height && self.stride == other.stride && self.bytes == other.bytes
+    }
+}
+
+impl View {
+    /// Recheck all public fields against the three current backing lengths before use.
+    #[total]
+    pub fn validate(&self, bytes: [usize; 3]) -> Result<(), Error> {
+        let rect = Rect { x: self.y.x, y: self.y.y, width: self.y.width, height: self.y.height };
+        let strides = [self.y.stride, self.cb.stride, self.cr.stride];
+        let v = view(self.source_width, self.source_height, strides, bytes, rect)?;
+        if !self.y.same(v.y) || !self.cb.same(v.cb) || !self.cr.same(v.cr) {
+            return Err(Error::Outside);
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,82 @@
+mod layout;
+mod crop;
+use crop::{view, Rect, Plane};
+use std::io::{self, Write};
+
+fn invalid() {
+    let r = Rect { x: 2, y: 2, width: 3, height: 1 };
+    let s = [7, 3, 4];
+    let b = [21, 6, 8];
+    for bad in [
+        Rect { x: 1, y: 0, width: 1, height: 1 },
+        Rect { x: 0, y: 1, width: 1, height: 1 },
+        Rect { x: 0, y: 0, width: 0, height: 1 },
+        Rect { x: 0, y: 0, width: 1, height: 0 },
+        Rect { x: 2, y: 0, width: 4, height: 1 },
+        Rect { x: 0, y: 2, width: 1, height: 2 },
+        Rect { x: 2, y: 2, width: usize::MAX, height: 1 },
+        Rect { x: usize::MAX - 1, y: 0, width: 3, height: 1 },
+    ] {
+        assert!(view(5, 3, s, b, bad).is_err());
+    }
+    for short in [[20, 6, 8], [21, 5, 8], [21, 6, 7]] {
+        assert!(view(5, 3, s, short, r).is_err());
+    }
+    for short in [[4, 3, 4], [7, 2, 4], [7, 3, 2]] {
+        assert!(view(5, 3, short, b, r).is_err());
+    }
+    let Ok(mut v) = view(5, 3, s, b, r) else { panic!() };
+    assert!(v.validate(b).is_ok() && v.validate([21, 5, 8]).is_err());
+    v.cr.x = 0;
+    assert!(v.validate(b).is_err());
+    v.y.y = usize::MAX;
+    assert!(v.y.offset(0, 0).is_err());
+    let max = usize::MAX;
+    let last = Rect { x: max - 1, y: 0, width: 1, height: 1 };
+    assert!(view(max, 2, [max; 3], [max; 3], last).is_err());
+    let Ok(wide) = view(max, 1, [max; 3], [max; 3], last) else { panic!() };
+    assert!(wide.y.offset(0, 0).unwrap() == max - 1);
+    assert!(wide.cb.offset(0, 0).unwrap() == max / 2);
+}
+
+fn read_plane(p: Plane, src: &[u8], out: &mut Vec<u8>)
+    requires { p.bytes ≡ length src.now }
+{
+    assert!(p.offset(p.width, 0).is_err() && p.offset(0, p.height).is_err());
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let Ok(n) = p.offset(x, y) else { panic!() };
+            out.push(src[n]);
+        }
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let Some(dir) = args.next() else { invalid(); return };
+    let w = args.next().unwrap().parse::<usize>().unwrap();
+    let h = args.next().unwrap().parse::<usize>().unwrap();
+    let mut strides = [0usize; 3];
+    for i in 0..3 { strides[i] = args.next().unwrap().parse::<usize>().unwrap(); }
+    let y = std::fs::read(format!("{}/y", dir)).unwrap();
+    let cb = std::fs::read(format!("{}/cb", dir)).unwrap();
+    let cr = std::fs::read(format!("{}/cr", dir)).unwrap();
+    let bytes = [y.len(), cb.len(), cr.len()];
+    let mut out = Vec::new();
+    for top in (0..h).step_by(2) {
+        for left in (0..w).step_by(2) {
+            for height in 1..=h.checked_sub(top).unwrap() {
+                for width in 1..=w.checked_sub(left).unwrap() {
+                    let rect = Rect { x: left, y: top, width, height };
+                    let Ok(v) = view(w, h, strides, bytes, rect) else { panic!() };
+                    assert!(v.validate(bytes).is_ok());
+                    read_plane(v.y, &y, &mut out);
+                    read_plane(v.cb, &cb, &mut out);
+                    read_plane(v.cr, &cr, &mut out);
+                }
+            }
+        }
+    }
+    io::stdout().write_all(&out).unwrap();
+}
