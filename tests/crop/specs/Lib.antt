@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌≤◌, ◌<◌, ◌/◌, ◌≡◌
+from native.Nat use mul-le-mul_right, suc-mul
+
+-- Apply to each source plane using the bounds established by view.
+-- The address in Plane.offset always lies in active source data.
+pub inside : (sw sh stride bytes left top w h x y : ℕ) →
+    sw ≤ stride → sh * stride ≤ bytes →
+    left + w ≤ sw → top + h ≤ sh → x < w → y < h →
+    (left + x < sw) × (top + y < sh) × ((top + y) * stride + left + x < bytes)
+inside sw sh stride bytes left top w h x y row extent right bottom col line =
+    let r : top + y < sh = omega (bottom, line) in
+    let last = mul-le-mul_right stride r in
+    (omega (right, col), r,
+     omega (last, suc-mul (top + y) stride, extent, right, col, row))
+
+-- Translating a luma sample then subsampling selects the same chroma
+-- coordinate as subsampling locally then adding the chroma origin.
+pub phase : (origin chroma n i : ℕ) → 2 * chroma ≡ origin → i < n →
+    (i / 2 < (n + 1) / 2) × ((origin + i) / 2 ≡ chroma + i / 2)
+phase origin chroma n i aligned valid = (omega valid, omega aligned)

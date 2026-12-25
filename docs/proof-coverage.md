@@ -37,6 +37,7 @@ RATTLE_FIXTURES=fixtures/generated bash scripts/verify-smoke.sh
 | Module | Checked property | Independent check |
 | --- | --- | --- |
 | [Layouts](layout.md) | Every in-range element fits its row and backing storage under the constructor bounds. | [Boundary cases](../tests/layout/main.rt) include the final pixel of odd-sized chroma planes. |
+| [Cropping](crop.md) | Every selected plane coordinate fits the source and even origins preserve chroma phase. | [Scalar crops](../tests/crop/check.py) select samples directly from padded and tight source rows. |
 | [Downscaling](scale.md) | All 16 output lanes of a SIMD block match the scalar formula. Separate contracts cover the tail and final column. | [Plane tests](../tests/scale/check.py) compare both paths with an integer reference across all 1,021 possible sums. |
 | [PCM WAV](wav.md) | Canonical encoding followed by the specified chunk reads recovers sample bytes, rate and channel count. | [Python wave](../tests/wav/check.py) and [FFmpeg](../tests/wav/reference.py) compare PCM bytes in both directions. |
 | [FLAC](flac.md) | Interleaving and frame traversal yield exactly the sample count declared by STREAMINFO, with two bytes per channel sample. | [Conversion tests](../tests/test_flac.py) compare WAV bytes and counts against known PCM and FFmpeg. |
