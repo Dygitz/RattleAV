@@ -158,6 +158,9 @@ timestamps and sync flags by track. Call `fragments::read` for a joined file or
 `fragments::read_segments` for separate initialization and media files.
 The probe and MP4-to-MP4 copy commands still require unfragmented MP4.
 
+The [AAC-LC spectral reader](docs/spectral.md) pairs each MP4 packet with
+quantized mono or stereo coefficients, window groups and scalefactors.
+
 The [Baseline H.264 access reader](docs/access.md) streams compressed
 pictures from MP4. The [picture decoder](docs/picture.md) uses
 [CAVLC](docs/cavlc.md), [inverse transforms](docs/transform.md), prediction

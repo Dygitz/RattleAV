@@ -7,6 +7,9 @@ identifies AAC-LC. Use `Audio.sample_rate` in Hz for the decimal
 The source is the AudioSpecificConfig (ASC) inside `esds`. Container
 defaults can differ from the coded audio, especially for mono.
 
+For decoding compressed packets, the [spectral reader](spectral.md)
+requires a smaller set of configurations and checks each audio element.
+
 ## Accepted records
 
 - A version-zero `esds` with zero flags contains one ES descriptor (tag 3).

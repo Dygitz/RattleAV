@@ -1,0 +1,35 @@
+// Each test record contains a book, a starting bit and eight bytes.
+// Return the exact consumed length, including sign and escape bits.
+use crate::{books, spectral};
+use std::fs::File;
+use std::io::Read;
+
+#[unconfined]
+pub fn run(path: &str) -> u8 {
+    let Ok(mut file) = File::open(path) else { return 3 };
+    let Ok(meta) = file.metadata() else { return 3 };
+    if meta.len() > 100000 || meta.len() % 10 != 0 { return 2; }
+    let mut data = vec![0u8; meta.len() as usize];
+    if file.read_exact(&mut data).is_err() { return 3; }
+    for i in 0..data.len()/10 {
+        let p = i*10;
+        let book = data[p];
+        let start = data[p+1] as usize;
+        if start > 64 { return 2; }
+        let mut b = spectral::Bits { bytes: &data[p+2..p+10], pos: start };
+        let result = if book == 0 {
+            books::scale(&mut b).map(|v| [v, 0, 0, 0])
+        } else {
+            books::tuple(&mut b, book)
+        };
+        match result {
+            Ok(v) => {
+                if b.pos < start || b.pos > 64 { return 4; }
+                println!("{} {} {} {} {}", b.pos - start, v[0], v[1], v[2], v[3]);
+            }
+            Err(spectral::Error::Malformed) => println!("invalid"),
+            Err(_) => return 5,
+        }
+    }
+    0
+}

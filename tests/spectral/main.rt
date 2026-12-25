@@ -1,0 +1,59 @@
+mod aac;
+mod books;
+mod spectral;
+mod packets;
+mod index;
+mod timing;
+mod sample;
+mod movie;
+mod boxes;
+mod reader;
+mod checkbooks;
+
+use std::fs::File;
+use boxes::Walker;
+
+#[unconfined]
+fn inspect(w: &mut Walker, scale: u32, track: &movie::Track) -> Result<(), spectral::Error> {
+    let mut stream = spectral::read(w, scale, track)?;
+    let c = stream.config;
+    println!("config {} {} {}", c.sample_rate, c.channels, c.frame_samples);
+    loop {
+        let u = match stream.next(w) {
+            Ok(Some(unit)) => unit,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                if !matches!(stream.next(w), Err(spectral::Error::Failed)) {
+                    panic!("continued after a bad sample");
+                }
+                return Err(e);
+            }
+        };
+        let p = u.packet;
+        println!("packet {} {} {} {} {}", p.dts, p.pts, p.duration, p.sample.offset, p.sample.size);
+        for ch in &u.frame.channels {
+            println!("window {} {}", ch.sequence, ch.shape);
+            for band in &ch.bands {
+                println!("band {} {} {} {} {}", band.start, band.end, band.book, band.scale,
+                    if band.ms { 1 } else { 0 });
+            }
+            println!("lines {:?}", ch.coeffs);
+        }
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let path = std::env::args().nth(1).unwrap();
+    if path == "--books" { return checkbooks::run(std::env::args().nth(2).unwrap().as_str()); }
+    let mut w = Walker::new(File::open(path).unwrap()).unwrap();
+    let m = movie::read(&mut w).unwrap();
+    for t in &m.tracks {
+        if t.handler != movie::SOUN { continue; }
+        if let Err(e) = inspect(&mut w, m.timescale, t) {
+            eprintln!("{:?}", e);
+            return 1;
+        }
+    }
+    0
+}
