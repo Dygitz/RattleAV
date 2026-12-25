@@ -1,5 +1,6 @@
 """Exercise the stream-copy CLI and its output publication boundary on Linux."""
 import ctypes
+import json
 import os
 from pathlib import Path
 import resource
@@ -10,7 +11,10 @@ import sys
 import tempfile
 import unittest
 
-from writer.inputs import pair, sparse
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
+from roundtrip import compare, probe
+from writer.inputs import box, pair, sparse, stream
+from movie_cases import timed
 
 
 def limit_output():
@@ -53,6 +57,118 @@ class StreamCopy(unittest.TestCase):
             with self.subTest(args=args):
                 self.run_command([self.exe, *args], 2)
                 self.assertFalse(self.dest.exists())
+
+    def mapped(self, *indices):
+        args = self.command()
+        args[3:3] = [arg for i in indices for arg in ("-map", f"0:{i}")]
+        return args
+
+    def test_map_syntax(self):
+        prefix = [self.exe, "-i", self.source]
+        suffix = ["-c", "copy", self.dest]
+        for value in ("0:", "1:0", "0:+1", "0:-1", "0: 1", "0:v", "0:2", "0:1:0",
+                      "0:4294967295", "0:4294967296", "0:０", "0", ""):
+            with self.subTest(value=value):
+                self.run_command([*prefix, "-map", value, *suffix], 2)
+        for args in (self.mapped(0, 1, 0), self.mapped(1, "01"), self.mapped(0, 2),
+                     [*prefix, "-map"], [*prefix, "-map", *suffix],
+                     [*prefix, "-map", "0:0", "-c", "pcm_s16le", self.dest],
+                     [*prefix, "-map", "0:1", "-c", "copy", "-f", "hls", self.dest]):
+            self.run_command(args, 2)
+        self.assertEqual(list(self.root.iterdir()), [self.source])
+
+    def test_map_order_and_publication(self):
+        # The original stream IDs are 53 (audio) and 12 (video).
+        for indices, payload in [((0,), b"bbaa"), ((1,), b"CDEVXYZ"),
+                                 ((1, 0), b"CDEVXYZbbaa"), ((0, 1), b"bbaaCDEVXYZ")]:
+            with self.subTest(indices=indices):
+                self.run_command(self.mapped(*indices))
+                data = self.dest.read_bytes()
+                self.assertEqual(data[48:data.index(b"moov") - 4], payload)
+                self.assertEqual(data.count(b"trak"), len(indices))
+                self.run_command(self.mapped(1), 3)
+                self.assertEqual(self.dest.read_bytes(), data)
+                self.dest.unlink()
+        self.run_command(self.mapped(0, 1), 3, preexec_fn=limit_output)
+        self.assertEqual(list(self.root.iterdir()), [self.source])
+
+    def test_map_duration(self):
+        # tkhd durations are already in movie ticks. Include both widths,
+        # the unknown sentinel and the largest finite version 0 duration.
+        for version, duration, expected in [(0, 123, 123), (0, 0, 0),
+                                           (0, 2**32-1, 2**32-1),
+                                           (1, 2**32-1, 2**64-1),
+                                           (0, 2**32-2, 2**32-2)]:
+            audio = stream(53, [8], [2], audio=True).replace(
+                timed(b"tkhd", 0, 53, 1000), timed(b"tkhd", 0, 53, duration))
+            video = stream(12, [10], [2])
+            movie = timed(b"mvhd", version, 1000, 9999)
+            self.source.write_bytes(box(b"mdat", b"AAVV") + box(b"moov", movie + audio + video))
+            self.run_command(self.mapped(0))
+            self.assertIn(timed(b"mvhd", version, 1000, expected), self.dest.read_bytes())
+            self.dest.unlink()
+
+        third = stream(22, [12], [2]).replace(
+            timed(b"tkhd", 0, 22, 1000), timed(b"tkhd", 0, 22, 1500))
+        short = stream(53, [8], [2], audio=True).replace(
+            timed(b"tkhd", 0, 53, 1000), timed(b"tkhd", 0, 53, 700))
+        movie = timed(b"mvhd", 0, 1000, 1500)
+        self.source.write_bytes(box(b"mdat", b"AAVVZZ") + box(b"moov", movie + short + video + third))
+        for indices in [(0, 1), (1, 0)]:
+            self.run_command(self.mapped(*indices))
+            self.assertIn(timed(b"mvhd", 0, 1000, 1000), self.dest.read_bytes())
+            self.dest.unlink()
+
+        # Never truncate a finite 64-bit track duration or turn it into the
+        # all-ones sentinel when the input movie header uses 32-bit fields.
+        for ticks in (2**32-1, 2**32+1):
+            audio = stream(53, [8], [2], audio=True)
+            body = audio[8:].replace(timed(b"tkhd", 0, 53, 1000), timed(b"tkhd", 1, 53, ticks))
+            for version in (0, 1):
+                movie = timed(b"mvhd", version, 1000, 9999)
+                self.source.write_bytes(box(b"mdat", b"AAVV") + box(b"moov", movie + box(b"trak", body) + video))
+                if version == 0:
+                    self.run_command(self.mapped(0), 5)
+                    self.assertFalse(self.dest.exists())
+                else:
+                    self.run_command(self.mapped(0))
+                    self.assertIn(timed(b"mvhd", 1, 1000, ticks), self.dest.read_bytes())
+                    self.dest.unlink()
+
+    def test_map_validation_scope(self):
+        # Validate headers for the whole movie, but never require a decoder
+        # configuration from an omitted track. The error identifies source order.
+        self.source.write_bytes(pair().replace(b"avc1", b"zzz1"))
+        message = self.run_command(self.mapped(1, 0), 5)
+        self.assertIn(b"track 2", message)
+        self.assertFalse(self.dest.exists())
+        self.run_command(self.mapped(0))
+        self.dest.unlink()
+        self.source.write_bytes(pair(handler=b"text"))
+        self.run_command(self.mapped(0), 5)
+        self.assertFalse(self.dest.exists())
+
+    def test_map_generated_tracks(self):
+        if not self.fixtures:
+            self.skipTest("enable fixtures to check mapped track contents")
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+            "testsrc2=size=96x64:rate=25:duration=2", "-f", "lavfi", "-i",
+            "anullsrc=r=48000:cl=stereo:d=0.75", "-map", "1:a", "-map", "0:v",
+            "-c:v", "libx264", "-threads:v", "1", "-bf", "2", "-c:a", "aac",
+            "-streamid", "0:53", "-streamid", "1:12", "-use_stream_ids_as_track_ids", "1",
+            self.source,
+        ], check=True, timeout=30)
+        before = [probe(self.source, raw) for raw in (True, False)]
+        self.assertEqual([track["id"] for track in before[0]], [53, 12])
+        for indices, seconds in [((0,), "0.750000"), ((1,), "2.000000"), ((1, 0), "2.000000")]:
+            with self.subTest(indices=indices):
+                self.run_command(self.mapped(*indices))
+                for raw, source in zip((True, False), before):
+                    compare([source[i] for i in indices], probe(self.dest, raw))
+                report = subprocess.check_output([self.probe, "-show_format", self.dest], timeout=10)
+                self.assertEqual(json.loads(report)["format"]["duration"], seconds)
+                self.dest.unlink()
 
     def test_copy_and_no_overwrite(self):
         original = self.source.read_bytes()

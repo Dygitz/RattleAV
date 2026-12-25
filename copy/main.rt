@@ -27,8 +27,9 @@ use std::os::fd::AsRawFd;
 use std::os::linux;
 use std::os::unix::fs::OpenOptionsExt;
 
-const HELP: &str = "Usage: rattleav -i INPUT -c copy OUTPUT\n\
-Copy all supported H.264 and AAC-LC tracks between local MP4 files.\n\
+const HELP: &str = "Usage: rattleav -i INPUT [-map 0:N ...] -c copy OUTPUT\n\
+Copy H.264 and AAC-LC tracks between local MP4 files.\n\
+Repeat -map 0:N to select zero-based stream indices in output order. All tracks by default.\n\
 Usage: rattleav -i INPUT -c pcm_s16le OUTPUT\n\
 Decode 16-bit mono or stereo FLAC with constant or verbatim subframes to WAV.\n\
 Usage: rattleav -i INPUT -c copy -f hls DIRECTORY\n\
@@ -55,7 +56,7 @@ enum Error {
 }
 
 #[derive(Drop)]
-enum Mode { Copy, Pcm, Hls }
+enum Mode { Copy(Vec<u32>), Pcm, Hls }
 
 #[derive(Drop)]
 struct Arguments {
@@ -74,6 +75,16 @@ fn local(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn selector(raw: &str) -> Result<u32, Error> {
+    let message = "expected -map 0:N with a decimal stream index";
+    let digits = raw.strip_prefix("0:").ok_or(Error::Usage(message))?;
+    if digits.is_empty() { return Err(Error::Usage(message)); }
+    for d in digits.as_bytes() {
+        if *d < b'0' || *d > b'9' { return Err(Error::Usage(message)); }
+    }
+    digits.parse::<u32>().map_err(|_| Error::Usage(message))
+}
+
 #[unconfined]
 fn options() -> Result<Option<Arguments>, Error> {
     let mut args = std::env::try_args().map_err(|_| Error::Usage("arguments must be UTF-8"))?;
@@ -86,13 +97,22 @@ fn options() -> Result<Option<Arguments>, Error> {
         return Err(Error::Usage("expected -i INPUT -c CODEC OUTPUT"));
     }
     let input = args.next().ok_or(Error::Usage("missing input"))?;
-    let flag = args.next().ok_or(Error::Usage("missing -c CODEC"))?;
+    let mut indices = Vec::new();
+    let mut flag = args.next().ok_or(Error::Usage("missing -c CODEC"))?;
+    while flag == "-map" {
+        let raw = args.next().ok_or(Error::Usage("missing stream selector"))?;
+        indices.push(selector(raw.as_str())?);
+        flag = args.next().ok_or(Error::Usage("missing -c CODEC"))?;
+    }
     let codec = args.next().ok_or(Error::Usage("missing codec"))?;
     let pcm = codec == "pcm_s16le";
     if flag != "-c" || (!pcm && codec != "copy") {
         return Err(Error::Usage("expected -c copy or -c pcm_s16le"));
     }
     let output = args.next().ok_or(Error::Usage("missing output"))?;
+    if !indices.is_empty() && (pcm || output == "-f") {
+        return Err(Error::Usage("-map requires ordinary MP4 stream copy"));
+    }
     let (output, mode) = if output == "-f" && !pcm {
         let format = args.next().ok_or(Error::Usage("missing format"))?;
         if format != "hls" { return Err(Error::Usage("expected -f hls")); }
@@ -100,7 +120,7 @@ fn options() -> Result<Option<Arguments>, Error> {
         local(dir.as_str())?;
         (dir.trim_end_matches('/').to_string(), Mode::Hls)
     } else {
-        (output, if pcm { Mode::Pcm } else { Mode::Copy })
+        (output, if pcm { Mode::Pcm } else { Mode::Copy(indices) })
     };
     if args.next().is_some() {
         return Err(Error::Usage("expected one output and no extra arguments"));
@@ -190,7 +210,8 @@ fn run(input: &str, output: &str, mode: Mode) -> Result<(), Error> {
     if let Mode::Pcm = mode { return convert_flac(file, meta.len(), output); }
     let mut walker = Walker::new(file).map_err(|_| Error::Io("cannot determine input size"))?;
     if let Mode::Hls = mode { return package::run(&mut walker, output); }
-    let plan = writer::plan(&mut walker, false).map_err(Error::Writer)?;
+    let Mode::Copy(indices) = mode else { return Err(Error::Usage("expected stream copy")); };
+    let plan = writer::plan_mapped(&mut walker, false, &indices).map_err(Error::Writer)?;
     let mut staged = stage(output)?;
     writer::write(&mut walker, &plan, &mut staged).map_err(Error::Writer)?;
     publish(&staged, output)
@@ -227,6 +248,10 @@ fn main() -> u8 {
         Error::Writer(W::Io) => (3, "io", "cannot read input or write output"),
         Error::Writer(W::Malformed) => (4, "malformed", "invalid MP4 structure"),
         Error::Writer(W::Unsupported) => (5, "unsupported", "cannot copy this MP4 layout"),
+        Error::Writer(W::InvalidMap(n)) => {
+            eprintln!("rattleav: usage: stream selector 0:{} is repeated or out of range", n);
+            return 2;
+        }
         Error::Writer(W::MalformedTrack(n)) => {
             eprintln!("rattleav: malformed: track {} is invalid, copy cancelled", n);
             return 4;
