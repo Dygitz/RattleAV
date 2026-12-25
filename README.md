@@ -1,9 +1,9 @@
 # RattleAV
 
-**RattleAV** inspects local MP4 and WebM files, copies compressed tracks into new MP4s and decodes supported H.264 video to YUV and FLAC audio to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
+**RattleAV** inspects local MP4 and WebM files, copies compressed tracks into new MP4s and decodes supported H.264 video to YUV and AAC-LC or FLAC audio to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
 
 - `rattleprobe` prints track metadata as JSON and seeks past media payloads. It reads MP4 movie headers at either end of a file and [VP9 and Opus tracks in WebM](docs/webm.md).
-- [`rattleav`](docs/copy.md) copies all or selected H.264 and AAC-LC tracks without re-encoding. It also [decodes Baseline H.264](docs/decode.md), [packages fragmented MP4 as local HLS](docs/hls.md) and [converts FLAC to PCM16 WAV](docs/flac.md). Each operation requires a new destination.
+- [`rattleav`](docs/copy.md) copies all or selected H.264 and AAC-LC tracks without re-encoding. It also [decodes Baseline H.264](docs/decode.md), [packages fragmented MP4 as local HLS](docs/hls.md) and converts [AAC-LC](docs/extract.md) or [FLAC](docs/flac.md) to PCM16 WAV. Each operation requires a new destination.
 
 [v0.1 preview notes](docs/preview.md) · [Probe compatibility](docs/rattleprobe-v0.1.md) · [Proof coverage](docs/proof-coverage.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md)
 
@@ -80,13 +80,29 @@ Open `presentation/index.m3u8` in an HLS player. The [packager](docs/hls.md)
 accepts one H.264 track with optional AAC-LC audio and requires an IDR picture at each fragment
 boundary. Audio and video endpoints must stay within one AAC frame at every boundary. It copies the existing fragments without starting a server.
 
+## Extract AAC audio
+
+Use one `-map 0:N` to select an AAC-LC track by its zero-based stream
+index. This example assumes the first track is video and the second is audio.
+
+```sh
+build/rattleprobe -show_streams input.mp4
+build/rattleav -i input.mp4 -map 0:1 -c pcm_s16le audio.wav
+```
+
+The [extractor](docs/extract.md) preserves the sample rate and channel count.
+It applies supported edits and shortened final packets once, including
+encoder priming when signaled. The decoder accepts 32, 44.1 and 48 kHz
+mono or stereo with 1,024 samples per block. See the
+[syntax limits](docs/spectral.md) before choosing an input.
+
 ## Convert FLAC to WAV
 
 ```sh
 build/rattleav -i input.flac -c pcm_s16le output.wav
 ```
 
-This first decoder accepts 16-bit mono and independent stereo with constant or verbatim subframes. Many FLAC files use prediction, which returns an unsupported-format error. Choose a new output name on a filesystem that supports the same atomic publication as MP4 copying. See the [FLAC guide](docs/flac.md) for limits, checksum coverage and a reproducible example.
+The FLAC decoder accepts 16-bit mono and independent stereo with constant or verbatim subframes. Many FLAC files use prediction, which returns an unsupported-format error. Choose a new output name on a filesystem that supports the same atomic publication as MP4 copying. See the [FLAC guide](docs/flac.md) for limits, checksum coverage and a reproducible example.
 
 ## Inspect streams
 
@@ -194,7 +210,7 @@ The [PNG decoder](docs/png.md) returns packed RGB or RGBA pixels from
 non-interlaced 8-bit truecolor images. It supports all five scanline
 filters and includes a [bounded zlib decoder](docs/inflate.md).
 
-The PNG decoder and scaler are library APIs. The FLAC command uses the WAV writer directly.
+The PNG decoder and scaler are library APIs. The FLAC and AAC commands share the WAV header writer.
 
 ## Proofs, tests and performance
 

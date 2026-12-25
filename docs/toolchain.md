@@ -112,6 +112,12 @@ With fixtures enabled they also check multiple video streams, variable
 frame durations and per-plane hashes through 1080p against ffprobe and
 FFmpeg. See [decoding and measurements](decode.md) for a standalone run.
 
+The [AAC spectral tests](spectral.md) check every Huffman book. The
+[synthesis tests](synthesis.md) measure PCM agreement with a pinned decoder.
+With fixtures enabled, FFmpeg supplies additional mono and stereo streams
+and independent decodes for [WAV extraction](extract.md). The comparison
+uses known PCM lengths so the expected count is independent of edit rounding.
+
 The [intra encoder](encoder.md) runs its reference checks in the suite.
 The optional [performance measurements](encoder.md#measurements) also
 need a C compiler for the small process launcher.
