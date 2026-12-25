@@ -33,7 +33,7 @@ Repeat -map 0:N to select zero-based stream indices in output order. All tracks 
 Usage: rattleav -i INPUT -c pcm_s16le OUTPUT\n\
 Decode 16-bit mono or stereo FLAC with constant or verbatim subframes to WAV.\n\
 Usage: rattleav -i INPUT -c copy -f hls DIRECTORY\n\
-Package one supported fragmented AVC track as a local HLS presentation.\n\
+Package fragmented H.264 video with optional AAC-LC audio as local HLS.\n\
 OUTPUT or DIRECTORY must be new. Use ./ before a filename starting with a dash.\n\
 Example: rattleav -i input.mp4 -c copy output.mp4\n";
 
@@ -244,7 +244,7 @@ fn main() -> u8 {
         Error::Flac(F::Limit) => (5, "unsupported", "FLAC size limit exceeded"),
         Error::Hls(H::Io) => (3, "io", "cannot read fragmented MP4"),
         Error::Hls(H::Malformed | H::Range | H::Time) => (4, "malformed", "invalid MP4 fragments or timeline"),
-        Error::Hls(H::Unsupported | H::Limit) => (5, "unsupported", "expected one independently segmented AVC track"),
+        Error::Hls(H::Unsupported | H::Limit) => (5, "unsupported", "expected synchronized AVC fragments with optional AAC-LC"),
         Error::Writer(W::Io) => (3, "io", "cannot read input or write output"),
         Error::Writer(W::Malformed) => (4, "malformed", "invalid MP4 structure"),
         Error::Writer(W::Unsupported) => (5, "unsupported", "cannot copy this MP4 layout"),

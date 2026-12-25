@@ -5,6 +5,7 @@ use crate::boxes::{self, Span, Walker};
 pub struct Audio {
     pub sample_rate: u32,
     pub channels: u8,
+    pub frame_samples: u32,
 }
 
 #[derive(Debug, Drop)]
@@ -115,6 +116,7 @@ fn config(data: &[u8]) -> Result<Audio, Error>
         (a : _) → result ≡ Ok a →
         (0 < a.sample_rate) × (a.sample_rate < 16777216)
         × ((a.channels ≡ 1) ⊎ (a.channels ≡ 2))
+        × ((a.frame_samples ≡ 960) ⊎ (a.frame_samples ≡ 1024))
     }
 {
     if data.len() < 2 || data[0] >> 3 == 0 {
@@ -149,7 +151,8 @@ fn config(data: &[u8]) -> Result<Audio, Error>
     if !tail.is_empty() && tail != &[0x56, 0xe5, 0] {
         return Err(Error::Unsupported);
     }
-    Ok(Audio { sample_rate, channels })
+    let frame_samples = if flags & 4 != 0 { 960 } else { 1024 };
+    Ok(Audio { sample_rate, channels, frame_samples })
 }
 
 const ES: u8 = 3;
@@ -165,6 +168,7 @@ fn decoder(walker: &mut Walker, body: Span) -> Result<Audio, Error>
         (a : _) → result ≡ Ok a →
         (0 < a.sample_rate) × (a.sample_rate < 16777216)
         × ((a.channels ≡ 1) ⊎ (a.channels ≡ 2))
+        × ((a.frame_samples ≡ 960) ⊎ (a.frame_samples ≡ 1024))
     }
 {
     // objectTypeIndication, stream flags, buffer size and the two bit rates.
@@ -200,6 +204,7 @@ pub fn read(walker: &mut Walker, esds: Span) -> Result<Audio, Error>
         (a : _) → result ≡ Ok a →
         (0 < a.sample_rate) × (a.sample_rate < 16777216)
         × ((a.channels ≡ 1) ⊎ (a.channels ≡ 2))
+        × ((a.frame_samples ≡ 960) ⊎ (a.frame_samples ≡ 1024))
     }
 {
     let mut version_flags = [0u8; 4];

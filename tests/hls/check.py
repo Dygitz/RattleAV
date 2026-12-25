@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 
+from aac_cases import asc, record as esds
 from avc_cases import picture, record, sequence
 from fragments_cases import fragment, run, traf, words
 from movie_cases import box, timed, track
@@ -37,6 +38,34 @@ def segment(seq, dts, duration=1, payload=IDR, *, flags=0, cto=0, padding=b""):
     def build(at):
         return traf(17, dts, run(0xf01, 1, at, duration, len(payload), flags, cto))
     return fragment(seq, build, payload + padding)
+
+
+def paired(*, audio_first=False, rate=48000, config=asc(3, 2)):
+    brands = box(b"ftyp", b"iso6" + words(0) + b"iso6")
+    empty = box(b"stsz", bytes(12))
+    video = track(17, duration=0, track_duration=0, minf=media(
+        entry(b"avc1", box(b"avcC", CONFIG)), extra=empty))
+    audio = track(3, b"soun", scale=rate, duration=0, track_duration=0, minf=media(
+        entry(b"mp4a", box(b"esds", esds(config))), extra=empty))
+    tracks = audio + video if audio_first else video + audio
+    defaults = box(b"trex", words(0, 3, 1, 1024, 2, 0)) + box(
+        b"trex", words(0, 17, 1, 1920, len(IDR), 0))
+    return brands + box(b"moov", timed(b"mvhd", 0, 1000, 0) + tracks + box(b"mvex", defaults))
+
+
+def pair_segment(seq, vd, ad, *, video=IDR, vt=1920, durations=(1024,),
+                 audio_first=False, reorder=False, overlap=0, flags=0, cto=0):
+    audio = b"aa" * len(durations)
+
+    def build(at):
+        vp = at + (len(audio) if audio_first else 0)
+        ap = at + (0 if audio_first else len(video)) + overlap
+        v = traf(17, vd, run(0x101, 1, vp, vt))
+        fields = [item for n in durations for item in (n, flags, cto)]
+        a = traf(3, ad, run(0xd01, len(durations), ap, *fields))
+        return a + v if reorder else v + a
+
+    return fragment(seq, build, audio + video if audio_first else video + audio)
 
 
 def check(exe, path):
@@ -122,6 +151,42 @@ seg-23.m4s
         "predicted-idr": nal(b"\x65\x9a\x3b"), "missing-pps": nal(b"\x65\x88\x40"),
     }.items():
         bad[label] = first + segment(21, 1, payload=payload)
+    # The first video duration includes 1,024 audio ticks of priming.
+    # All three orders (movie, traf, physical payload) may be independent.
+    for audio_first in [True, False]:
+        f = paired(audio_first=audio_first)
+        body = pair_segment(31, 0, 0, vt=3840, durations=(1024, 1024),
+                            audio_first=True, reorder=not audio_first)
+        tail = pair_segment(32, 3840, 2048, vt=960, durations=(512,), reorder=audio_first)
+        result = invoke(f + body + tail)
+        if not result.startswith(f"0 {len(f)} 90000\n") or not result.endswith(
+                "#EXTINF:0.042667,\nseg-31.m4s\n#EXTINF:0.010666,\nseg-32.m4s\n#EXT-X-ENDLIST\n"):
+            raise AssertionError(result)
+
+    # ±1,024 audio ticks are allowed. One more video tick of skew is not.
+    f = paired()
+    invoke(f + pair_segment(1, 0, 0, vt=3840))
+    invoke(f + pair_segment(1, 0, 0, durations=(1024, 1024)))
+    start = f + pair_segment(1, 0, 0)
+    match = pair_segment(1, 0, 0)
+    bad.update({
+        "wrong-audio-clock": paired(rate=44100) + match,
+        "short-frame-config": paired(config=asc(3, flags=4)) + match,
+        "unsupported-frequency": paired(rate=32000, config=asc(5)) + match,
+        "unsupported-codec": paired(config=asc(3, profile=1)) + match,
+        "audio-gap": start + pair_segment(2, 1920, 1025),
+        "audio-missing": start + segment(2, 1920, duration=1920),
+        "audio-not-sync": f + pair_segment(1, 0, 0, flags=65536),
+        "audio-reordered": f + pair_segment(1, 0, 0, cto=3),
+        "audio-long-frame": f + pair_segment(1, 0, 0, durations=(1025,)),
+        "audio-midstream-short": f + pair_segment(1, 0, 0, durations=(512, 1024)),
+        "audio-early-tail": f + pair_segment(1, 0, 0, durations=(512,)) + pair_segment(2, 1920, 512),
+        "audio-first-predicted": f + pair_segment(1, 0, 0, audio_first=True, video=P),
+        "audio-leads": f + pair_segment(1, 0, 0, vt=1919, durations=(1024, 1024)),
+        "audio-lags": f + pair_segment(1, 0, 0, vt=3841),
+        "audio-overlap": f + pair_segment(1, 0, 0, overlap=-1),
+        "cumulative-drift": f + pair_segment(1, 0, 0, vt=3000) + pair_segment(2, 3000, 1024, vt=3000),
+    })
     for label, source in bad.items():
         try:
             invoke(source, ok=False)

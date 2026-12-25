@@ -20,7 +20,9 @@ defaults can differ from the coded audio, especially for mono.
   table (96,000 down to 7,350 Hz). Index 15 supplies a nonzero unsigned
   24-bit rate. Reserved indices 13 and 14 are malformed.
 - Channel configuration 1 means mono and 2 means stereo. Both frame
-  lengths are accepted. Program configuration elements, other layouts,
+  lengths are accepted. `Audio.frame_samples` gives 1,024 samples for
+  a clear `frameLengthFlag` and 960 for a set flag. The [HLS packager](hls.md)
+  accepts only 1,024. Program configuration elements, other layouts,
   core-coder dependencies, extension flags, HE-AAC and parametric stereo
   are unsupported. The only accepted suffix is FFmpeg's three-byte
   `56 e5 00` sync extension explicitly signaling that SBR is absent.

@@ -1,7 +1,7 @@
 //! Plan a local VOD presentation without rewriting the media or changing its clock.
 use crate::boxes::{self, Span, Walker};
 use crate::fragments::{self, Error, Packet};
-use crate::{avc, movie, sample, timing};
+use crate::{aac, avc, movie, sample, timing};
 
 #[derive(Drop)]
 pub struct Segment {
@@ -59,7 +59,7 @@ fn config(w: &mut Walker, avcc: Span) -> Result<(), Error> {
 
 #[unconfined]
 #[never_panics]
-fn init(w: &mut Walker) -> Result<Span, Error> {
+fn init(w: &mut Walker) -> Result<(Span, u32), Error> {
     let root = w.root();
     let f = w.next(root, 0).map_err(error)?;
     if f.kind != 0x66747970 { return Err(Error::Unsupported); }
@@ -74,26 +74,81 @@ fn init(w: &mut Walker) -> Result<Span, Error> {
     let m = w.next(root, f.body.end).map_err(error)?;
     if !compatible || m.kind != boxes::MOOV { return Err(Error::Unsupported); }
     let mvhd = child(w, m.body, 0x6d766864)?;
-    let trak = child(w, m.body, 0x7472616b)?;
     let mvex = child(w, m.body, 0x6d766578)?;
-    if mvex.start < trak.end || mvhd.start > mvhd.end || mvhd.end - mvhd.start < 100 ||
+    if mvhd.start > mvhd.end || mvhd.end - mvhd.start < 100 ||
         word(w, mvhd, 0)? != 0 || word(w, mvhd, 12)? == 0 || word(w, mvhd, 16)? != 0 {
         return Err(Error::Unsupported);
     }
-    let track = movie::read_track(w, trak).map_err(|e| match e {
-        movie::Error::Box(boxes::Error::Io) => Error::Io,
-        _ => Error::Malformed,
-    })?;
-    if track.handler != movie::VIDE || track.track_duration != Some(0) || track.duration != Some(0) {
-        return Err(Error::Unsupported);
+    let mut video = None;
+    let mut audio = false;
+    let mut at = m.body.start;
+    while at < m.body.end {
+        let h = w.next(m.body, at).map_err(error)?;
+        at = h.body.end;
+        if h.kind != 0x7472616b { continue; }
+        if at > mvex.start { return Err(Error::Unsupported); }
+        let track = movie::read_track(w, h.body).map_err(|e| match e {
+            movie::Error::Box(boxes::Error::Io) => Error::Io,
+            _ => Error::Malformed,
+        })?;
+        if track.track_duration != Some(0) || track.duration != Some(0) {
+            return Err(Error::Unsupported);
+        }
+        let desc = sample::read(w, &track).map_err(|e| match e {
+            sample::Error::Io => Error::Io,
+            _ => Error::Malformed,
+        })?;
+        if track.handler == movie::VIDE && desc.tag == sample::AVC1 && video.is_none() {
+            config(w, desc.config)?;
+            video = Some(track.id);
+        } else if track.handler == movie::SOUN && desc.tag == sample::MP4A && !audio {
+            let a = aac::read(w, desc.config).map_err(|e| match e {
+                aac::Error::Io => Error::Io,
+                aac::Error::Unsupported => Error::Unsupported,
+                aac::Error::Malformed => Error::Malformed,
+            })?;
+            if a.sample_rate != track.timescale || !matches!(a.sample_rate, 44100 | 48000)
+                || a.frame_samples != 1024 { return Err(Error::Unsupported); }
+            audio = true;
+        } else { return Err(Error::Unsupported); }
     }
-    let desc = sample::read(w, &track).map_err(|e| match e {
-        sample::Error::Io => Error::Io,
-        _ => Error::Malformed,
-    })?;
-    if desc.tag != sample::AVC1 { return Err(Error::Unsupported); }
-    config(w, desc.config)?;
-    Ok(Span { start: 0, end: m.body.end, depth: 0 })
+    Ok((Span { start: 0, end: m.body.end, depth: 0 }, video.ok_or(Error::Unsupported)?))
+}
+
+// Validate every track's addressing before lifting the moof and mdat as one.
+// The fragment reader requires unique, known IDs and non-empty runs.
+#[unconfined]
+#[never_panics]
+fn relative(w: &mut Walker, moof: Span, tracks: usize) -> Result<(), Error> {
+    let mut count = 0usize;
+    let mut at = moof.start;
+    while at < moof.end {
+        let h = w.next(moof, at).map_err(error)?;
+        at = h.body.end;
+        if h.kind != 0x74726166 { continue; }
+        let tfhd = child(w, h.body, 0x74666864)?;
+        if word(w, tfhd, 0)? & 0x20000 == 0 { return Err(Error::Unsupported); }
+        count = count.checked_add(1).ok_or(Error::Limit)?;
+    }
+    if count != tracks { return Err(Error::Unsupported); }
+    Ok(())
+}
+
+// Limit cumulative skew at every boundary to one AAC access unit in either
+// direction. Cross multiply in u128 to avoid introducing any clock rounding.
+#[total]
+fn synchronized(video: u64, vr: u32, audio: u64, ar: u32) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt → (0 < vr) × (0 < ar)
+        × (video * ar ≤ audio * vr + 1024 * vr)
+        × (audio * vr ≤ video * ar + 1024 * vr)
+    }
+{
+    let v = video as u128 * ar as u128;
+    let a = audio as u128 * vr as u128;
+    let limit = 1024 * vr as u128;
+    if vr == 0 || ar == 0 || v > a + limit || a > v + limit { return Err(Error::Time); }
+    Ok(())
 }
 
 // One slice per sample. Check the length-delimited NAL headers and the
@@ -189,12 +244,18 @@ fn ceiling(us: u64) -> u64
 #[never_panics]
 pub fn plan(w: &mut Walker) -> Result<Plan, Error> {
     let tracks = fragments::read(w)?;
-    if tracks.len() != 1 { return Err(Error::Unsupported); }
-    let track = &tracks[0];
-    let init = init(w)?;
+    if tracks.is_empty() || tracks.len() > 2 { return Err(Error::Unsupported); }
+    let (init, video_id) = init(w)?;
+    let (track, audio) = if tracks[0].id == video_id {
+        (&tracks[0], tracks.get(1))
+    } else if tracks.len() == 2 && tracks[1].id == video_id {
+        (&tracks[1], Some(&tracks[0]))
+    } else { return Err(Error::Malformed); };
     let root = w.root();
     let mut c = Cursor { offset: 0, clock: 0 };
     let mut index = 0usize;
+    let mut sound = Cursor { offset: 0, clock: 0 };
+    let mut aindex = 0usize;
     let mut at = init.end;
     let mut segments: Vec<Segment> = Vec::new();
     let mut entries = String::new();
@@ -209,20 +270,42 @@ pub fn plan(w: &mut Walker) -> Result<Plan, Error> {
         if let Some(last) = segments.last() {
             if last.number.checked_add(1) != Some(number) { return Err(Error::Unsupported); }
         }
-        let traf = child(w, moof.body, 0x74726166)?;
-        let tfhd = child(w, traf, 0x74666864)?;
-        if word(w, tfhd, 0)? & 0x20000 == 0 { return Err(Error::Unsupported); }
+        relative(w, moof.body, tracks.len())?;
         let data = w.next(root, moof.body.end).map_err(error)?;
         if data.kind != 0x6d646174 { return Err(Error::Malformed); }
         let start = c.clock;
-        c.offset = data.body.start;
-        while c.offset < data.body.end {
-            let p = track.packets.get(index).ok_or(Error::Malformed)?;
-            let first = c.offset == data.body.start;
-            if first && !p.sync { return Err(Error::Unsupported); }
-            let sample = step(&mut c, p, data.body.end)?;
-            picture(w, sample, first)?;
-            index = index.checked_add(1).ok_or(Error::Limit)?;
+        let audio_start = sound.clock;
+        // Walk in file order, with a distinct decode cursor for each track.
+        // A hole or overlap cannot satisfy the next byte position.
+        let mut pos = data.body.start;
+        while pos < data.body.end {
+            let video = track.packets.get(index);
+            if let Some(p) = video {
+                if p.offset == pos {
+                    let first = c.clock == start;
+                    if first && !p.sync { return Err(Error::Unsupported); }
+                    c.offset = pos;
+                    let sample = step(&mut c, p, data.body.end)?;
+                    picture(w, sample, first)?;
+                    pos = c.offset;
+                    index = index.checked_add(1).ok_or(Error::Limit)?;
+                    continue;
+                }
+            }
+            let a = audio.ok_or(Error::Malformed)?;
+            let p = a.packets.get(aindex).ok_or(Error::Malformed)?;
+            aindex = aindex.checked_add(1).ok_or(Error::Limit)?;
+            // Keep priming and tail ticks exactly as signaled in the runs.
+            if !p.sync || p.duration > 1024 || (p.duration < 1024 && aindex != a.packets.len()) {
+                return Err(Error::Unsupported);
+            }
+            sound.offset = pos;
+            step(&mut sound, p, data.body.end)?;
+            pos = sound.offset;
+        }
+        if let Some(a) = audio {
+            if sound.clock == audio_start { return Err(Error::Malformed); }
+            synchronized(c.clock, track.timescale, sound.clock, a.timescale)?;
         }
         let us = elapsed(start, c.clock, track.timescale)?;
         target = target.max(ceiling(us));
@@ -231,9 +314,14 @@ pub fn plan(w: &mut Walker) -> Result<Plan, Error> {
         segments.push(Segment { bytes, number, duration: c.clock - start });
         at = data.body.end;
     }
+    if let Some(a) = audio {
+        if aindex != a.packets.len() { return Err(Error::Malformed); }
+    }
     if index != track.packets.len() || segments.is_empty() { return Err(Error::Malformed); }
+    // AAC sync flags alone do not establish a fresh decoder's overlap state.
+    let independent = if audio.is_none() { "#EXT-X-INDEPENDENT-SEGMENTS\n" } else { "" };
     let playlist = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{}\n\
-        #EXT-X-MEDIA-SEQUENCE:{}\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n\
-        #EXT-X-MAP:URI=\"init.mp4\"\n{}#EXT-X-ENDLIST\n", target, segments[0].number, entries);
+        #EXT-X-MEDIA-SEQUENCE:{}\n#EXT-X-PLAYLIST-TYPE:VOD\n{}\
+        #EXT-X-MAP:URI=\"init.mp4\"\n{}#EXT-X-ENDLIST\n", target, segments[0].number, independent, entries);
     Ok(Plan { init, timescale: track.timescale, segments, playlist })
 }

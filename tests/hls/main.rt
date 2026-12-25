@@ -4,6 +4,7 @@ mod boxes;
 mod movie;
 mod sample;
 mod avc;
+mod aac;
 mod timing;
 mod fragments;
 mod hls;
