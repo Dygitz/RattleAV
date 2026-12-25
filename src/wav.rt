@@ -1,0 +1,207 @@
+//! In-memory RIFF WAVE. Borrow PCM16 on read and own a canonical encoding on write.
+ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
+ghost { from native.List use take, drop };
+use core::slice::copy_chunk_at;
+use crate::{layout, reader};
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Truncated,
+    Malformed,
+    Unsupported,
+    TooLarge,
+}
+
+#[total]
+fn read_u16(input: &[u8], at: usize) -> Result<u16, Error>
+    ensures { (n : _) → result ≡ Ok n → n ≡ of_little_endian (take 2 (drop at input.now)) }
+{
+    let _ = reader::skip(input, at, 2).map_err(|_| Error::Truncated)?;
+    Ok(u16::from_le_bytes(copy_chunk_at(input, at)))
+}
+
+#[total]
+fn read_u32(input: &[u8], at: usize) -> Result<u32, Error>
+    ensures { (n : _) → result ≡ Ok n → n ≡ of_little_endian (take 4 (drop at input.now)) }
+{
+    let _ = reader::skip(input, at, 4).map_err(|_| Error::Truncated)?;
+    Ok(u32::from_le_bytes(copy_chunk_at(input, at)))
+}
+
+#[never_panics]
+fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    out.extend_from_slice(bytes);
+}
+
+#[never_panics]
+fn header(channels: u16, rate: u32, byte_rate: u32, size: u32) -> Vec<u8>
+    requires { (channels ≤ 2) × (36 + size < 2 ^ 32) }
+    ensures { result ≡ specs.header channels rate byte_rate size }
+{
+    let mut out = Vec::new();
+    append(&mut out, b"RIFF");
+    append(&mut out, &(36 + size).to_le_bytes());
+    append(&mut out, b"WAVEfmt ");
+    append(&mut out, &16u32.to_le_bytes());
+    append(&mut out, &1u16.to_le_bytes());
+    append(&mut out, &channels.to_le_bytes());
+    append(&mut out, &rate.to_le_bytes());
+    append(&mut out, &byte_rate.to_le_bytes());
+    append(&mut out, &(2 * channels).to_le_bytes());
+    append(&mut out, &16u16.to_le_bytes());
+    append(&mut out, b"data");
+    append(&mut out, &size.to_le_bytes());
+    out
+}
+
+/// Validate the PCM layout and compute the byte rate without wrapping.
+#[never_panics]
+fn format(rate: u32, channels: u16, bytes: usize) -> Result<(layout::Pcm, u32), Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (0 < rate) × (0 < channels) × (channels ≤ 2) × (p.1 ≡ rate * (2 * channels)) ×
+        (p.0.channels ≡ channels) × (p.0.frame_bytes ≡ channels * 2) ×
+        (p.0.frames * p.0.frame_bytes ≡ bytes)
+    }
+{
+    if channels == 0 || rate == 0 { return Err(Error::Malformed); }
+    if channels > 2 { return Err(Error::Unsupported); }
+    let byte_rate = (rate as u64) * (2 * channels as u64);
+    if byte_rate > u32::MAX as u64 { return Err(Error::TooLarge); }
+    let pcm = layout::pcm(bytes, channels as usize).map_err(|_| Error::Malformed)?;
+    Ok((pcm, byte_rate as u32))
+}
+
+/// Produce a canonical file with a 16-byte fmt body and one data chunk.
+#[never_panics]
+pub fn write(rate: u32, channels: u16, samples: &[u8]) -> Result<Vec<u8>, Error>
+    ensures {
+        (file : _) → result ≡ Ok file →
+        (length samples.now + 36 < 2 ^ 32) × (0 < channels) × (channels ≤ 2) ×
+        (rate * (2 * channels) < 2 ^ 32) × (0 < rate) ×
+        (file ≡ specs.encode channels rate samples.now)
+    }
+{
+    let (_, byte_rate) = format(rate, channels, samples.len())?;
+    if samples.len() > (u32::MAX - 36) as usize { return Err(Error::TooLarge); }
+    let mut out = header(channels, rate, byte_rate, samples.len() as u32);
+    append(&mut out, samples);
+    Ok(out)
+}
+
+/// A borrowed, complete sequence of interleaved signed 16-bit little-endian frames.
+#[derive(Drop)]
+pub struct Wave<'a> {
+    pub rate: u32,
+    pub pcm: layout::Pcm,
+    pub samples: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+struct Format {
+    channels: u16,
+    rate: u32,
+    byte_rate: u32,
+    align: u16,
+}
+
+#[total]
+fn parse_format(body: &[u8]) -> Result<Format, Error>
+    ensures {
+        (f : _) → result ≡ Ok f →
+        (f.channels ≡ specs.field body.now 2 2) × (f.rate ≡ specs.field body.now 4 4) ×
+        (f.byte_rate ≡ specs.field body.now 8 4) × (f.align ≡ specs.field body.now 12 2)
+    }
+{
+    if body.len() < 16 { return Err(Error::Malformed); }
+    if read_u16(body, 14)? != 16 { return Err(Error::Unsupported); }
+    let channels = read_u16(body, 2)?;
+    match read_u16(body, 0)? {
+        1 => {
+            if body.len() != 16 && (body.len() != 18 || read_u16(body, 16)? != 0) {
+                return Err(Error::Malformed);
+            }
+        }
+        0xfffe => {
+            // WAVE_FORMAT_EXTENSIBLE, KSDATAFORMAT_SUBTYPE_PCM only.
+            if body.len() != 40 || read_u16(body, 16)? != 22 { return Err(Error::Malformed); }
+            if read_u16(body, 18)? != 16 ||
+                &body[24..] != b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71" {
+                return Err(Error::Unsupported);
+            }
+            let mask = read_u32(body, 20)?;
+            if mask != 0 && !(channels == 1 && mask == 4) && !(channels == 2 && mask == 3) {
+                return Err(Error::Unsupported);
+            }
+        }
+        _ => return Err(Error::Unsupported),
+    }
+    Ok(Format {
+        channels,
+        rate: read_u32(body, 4)?,
+        byte_rate: read_u32(body, 8)?,
+        align: read_u16(body, 12)?,
+    })
+}
+
+#[total]
+fn chunk(input: &[u8], start: usize) -> Result<(u32, &[u8], usize), Error>
+    ensures {
+        (c : _) → result ≡ Ok c →
+        (start + 8 ≤ c.2) × (c.2 ≤ length input.now) ×
+        (c.0 ≡ specs.field input.now start 4) × (c.1.now ≡ specs.body input.now start) ×
+        (c.2 ≡ specs.next input.now start)
+    }
+{
+    let body = reader::skip(input, start, 8).map_err(|_| Error::Truncated)?;
+    let tag = read_u32(input, start)?;
+    let size = read_u32(input, start + 4)? as usize;
+    let (bytes, end) = reader::take(input, body, size).map_err(|_| Error::Truncated)?;
+    // RIFF does not count the odd-byte pad in the chunk length.
+    let next = reader::skip(input, end, size % 2).map_err(|_| Error::Truncated)?;
+    Ok((tag, bytes, next))
+}
+
+#[never_panics]
+pub fn read(input: &[u8]) -> Result<Wave<'_>, Error>
+    ensures {
+        (w : _) → result ≡ Ok w →
+        (0 < w.rate) × (0 < w.pcm.channels) × (w.pcm.channels ≤ 2) ×
+        (w.pcm.frame_bytes ≡ w.pcm.channels * 2) ×
+        (w.pcm.frames * w.pcm.frame_bytes ≡ length w.samples.now)
+    }
+{
+    if input.len() < 12 { return Err(Error::Truncated); }
+    if &input[..4] != b"RIFF" || &input[8..12] != b"WAVE" { return Err(Error::Unsupported); }
+    let size = read_u32(input, 4)? as usize;
+    if size > input.len() - 8 { return Err(Error::Truncated); }
+    if size != input.len() - 8 { return Err(Error::Malformed); }
+    let mut at = 12;
+    let mut fmt = None;
+    let mut data = None;
+    while at < input.len() {
+        let (tag, body, next) = chunk(input, at)?;
+        at = next;
+        match tag {
+            0x20746d66 => { // fmt
+                if fmt.is_some() { return Err(Error::Malformed); }
+                fmt = Some(parse_format(body)?);
+            }
+            0x61746164 => { // data
+                if data.is_some() || fmt.is_none() { return Err(Error::Malformed); }
+                data = Some(body);
+            }
+            0x5453494c if body.starts_with(b"wavl") => return Err(Error::Unsupported),
+            _ => {}
+        }
+    }
+    let f = fmt.ok_or(Error::Malformed)?;
+    let samples = data.ok_or(Error::Malformed)?;
+    let (pcm, byte_rate) = format(f.rate, f.channels, samples.len())?;
+    if f.byte_rate != byte_rate || f.align as usize != pcm.frame_bytes {
+        return Err(Error::Malformed);
+    }
+    Ok(Wave { rate: f.rate, pcm, samples })
+}
