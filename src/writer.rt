@@ -15,6 +15,7 @@ pub enum Error {
     Io,
     Malformed,
     Unsupported,
+    InvalidMap(u32),
     MalformedTrack(u32),
     UnsupportedTrack(u32),
 }
@@ -121,6 +122,7 @@ pub fn place(at: u64, source: u64, size: u32) -> Result<Placement, Error>
 
 #[derive(Clone, Copy)]
 struct TrackPlan {
+    number: u32,
     first: usize,
     end: usize,
     track: movie::Track,
@@ -392,11 +394,80 @@ pub fn media_size(end: u64, movie_bytes: usize) -> Result<u64, Error>
     Ok(end - 32)
 }
 
-/// No output is opened or written in this phase. Decode order, not the input's
-/// physical interleave, determines the output layout.
+/// Diagnostics use the one-based source track number even when output order changes.
+#[total]
+fn stream_number(index: u32, count: usize) -> Result<u32, Error>
+    ensures {
+        (n : _) → result ≡ Ok n → (index < count) × (n ≡ index + 1)
+    }
+{
+    if index == u32::MAX || index as usize >= count { return Err(Error::InvalidMap(index)); }
+    Ok(index + 1)
+}
+
+// tkhd already uses the movie clock. Unknown duration dominates the maximum.
+#[total]
+fn longest(a: u64, b: u64) -> u64
+    ensures { (a ≤ result) × (b ≤ result) × ((result ≡ a) ⊎ (result ≡ b)) }
+{
+    if a < b { b } else { a }
+}
+
+#[total]
+fn duration32(ticks: u64) -> Result<u32, Error>
+    ensures {
+        (n : _) → result ≡ Ok n →
+        ((ticks ≡ 2 ^ 64 - 1) × (n ≡ 2 ^ 32 - 1)) ⊎ ((ticks ≡ n) × (n < 2 ^ 32 - 1))
+    }
+{
+    if ticks == u64::MAX { return Ok(u32::MAX); }
+    if ticks >= u32::MAX as u64 { return Err(Error::Unsupported); }
+    Ok(ticks as u32)
+}
+
+/// Retain the original header version and replace its duration in the same
+/// clock. All-ones u64 represents an unknown duration at either width.
+#[unconfined]
+#[never_panics]
+pub(crate) fn duration(w: &mut Walker, out: &mut Vec<u8>, parent: Span, tag: u32,
+                       ticks: u64) -> Result<(), Error> {
+    let extra = match tag {
+        0x6d766864 | 0x6d646864 => 0, // mvhd, mdhd
+        0x746b6864 => 4, // tkhd has a reserved word before its duration
+        _ => return Err(Error::Unsupported),
+    };
+    let start = out.len();
+    keep(w, out, parent, tag)?;
+    if start > out.len() { return Err(Error::Malformed); }
+    let header = &mut out[start..];
+    if header.len() < 28 + extra { return Err(Error::Malformed); }
+    match header[8] {
+        0 => header[24 + extra..28 + extra].copy_from_slice(&duration32(ticks)?.to_be_bytes()),
+        1 => {
+            if header.len() < 40 + extra { return Err(Error::Malformed); }
+            header[32 + extra..40 + extra].copy_from_slice(&ticks.to_be_bytes());
+        }
+        _ => return Err(Error::Unsupported),
+    }
+    Ok(())
+}
+
+/// Plan all tracks in movie order before writing any output.
 #[unconfined]
 #[never_panics]
 pub fn plan(w: &mut Walker, force_wide: bool) -> Result<Plan, Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (types.writer-FIRST ≤ p.end) × (p.end + length p.moov ≤ 2 ^ 63 - 1)
+    }
+{
+    plan_mapped(w, force_wide, &[])
+}
+
+/// An empty map means all streams. Otherwise each source index appears at most once.
+#[unconfined]
+#[never_panics]
+pub fn plan_mapped(w: &mut Walker, force_wide: bool, indices: &[u32]) -> Result<Plan, Error>
     ensures {
         (p : _) → result ≡ Ok p →
         (types.writer-FIRST ≤ p.end) × (p.end + length p.moov ≤ 2 ^ 63 - 1)
@@ -406,26 +477,41 @@ pub fn plan(w: &mut Walker, force_wide: bool) -> Result<Plan, Error>
     let movie = movie::read(w).map_err(|e| diagnose(w, moov, e))?;
     let mut plan = Plan { samples: Vec::new(), end: FIRST, moov: Vec::new() };
     let mut tracks = Vec::new();
-    let mut number = 0u32;
-    for track in &movie.tracks {
-        if number == u32::MAX { return Err(Error::Unsupported); }
-        number += 1;
+    let count = movie.tracks.len();
+    if count > u32::MAX as usize { return Err(Error::Unsupported); }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut ticks = 0;
+    let selected = if indices.is_empty() { count } else { indices.len() };
+    for i in 0..selected {
+        let index = if indices.is_empty() {
+            if i >= count { return Err(Error::Malformed); }
+            i as u32
+        } else {
+            let n = *indices.get(i).ok_or(Error::Malformed)?;
+            if !seen.insert(n) { return Err(Error::InvalidMap(n)); }
+            n
+        };
+        let number = stream_number(index, count)?;
+        let track = &movie.tracks[index as usize];
+        ticks = longest(ticks, track.track_duration.unwrap_or(u64::MAX));
         let first = plan.samples.len();
         index_track(w, movie.timescale, track, &mut plan).map_err(|e| track_error(e, number))?;
-        tracks.push(TrackPlan { first, end: plan.samples.len(), track: *track });
+        tracks.push(TrackPlan { number, first, end: plan.samples.len(), track: *track });
     }
     let wide = force_wide || plan.end > u32::MAX as u64;
     let root = begin(&mut plan.moov, boxes::MOOV)?;
-    keep(w, &mut plan.moov, moov, 0x6d766864)?; // mvhd
-    let mut ordinal = 0u32;
+    if tracks.len() < count {
+        duration(w, &mut plan.moov, moov, 0x6d766864, ticks)?;
+    } else {
+        keep(w, &mut plan.moov, moov, 0x6d766864)?; // mvhd
+    }
     for part in &tracks {
-        if part.first > part.end || part.end > plan.samples.len() || ordinal == u32::MAX {
+        if part.first > part.end || part.end > plan.samples.len() {
             return Err(Error::Malformed);
         }
-        ordinal += 1;
         let samples = &plan.samples[part.first..part.end];
         track_boxes(w, &mut plan.moov, &part.track, samples, wide)
-            .map_err(|e| track_error(e, ordinal))?;
+            .map_err(|e| track_error(e, part.number))?;
     }
     finish(&mut plan.moov, root)?;
     media_size(plan.end, plan.moov.len())?;

@@ -128,7 +128,11 @@ The proofs do not establish which durations the file should declare.
 
 ## Planning and writing an MP4
 
-The [writer](writer.md) validates each track before opening an output.
+The [writer](writer.md) validates selected tracks before opening an output.
+`stream_number` checks the conversion from a zero-based index to a source
+track number. `longest` takes the maximum of two known durations and
+`duration32` reserves the unknown-duration sentinel. [CLI tests](../tests/stream_copy.py)
+check track routing, order, edit lists and the duration of the retained movie.
 [`place`](../src/writer.rt) checks source and destination bounds and the
 exclusive end of each sample. `box_size` checks the length of a metadata
 box, and `media_size` relates the extended media box length to the start

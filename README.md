@@ -3,7 +3,7 @@
 **RattleAV** inspects local MP4 and WebM files, copies compressed tracks into new MP4s and decodes a subset of FLAC to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
 
 - `rattleprobe` prints track metadata as JSON and seeks past media payloads. It reads MP4 movie headers at either end of a file and [VP9 and Opus tracks in WebM](docs/webm.md).
-- [`rattleav`](docs/copy.md) copies every supported H.264 and AAC-LC track without re-encoding. It also [packages fragmented MP4 as local HLS](docs/hls.md) and [converts FLAC to PCM16 WAV](docs/flac.md). Each operation requires a new destination.
+- [`rattleav`](docs/copy.md) copies all or selected H.264 and AAC-LC tracks without re-encoding. It also [packages fragmented MP4 as local HLS](docs/hls.md) and [converts FLAC to PCM16 WAV](docs/flac.md). Each operation requires a new destination.
 
 [v0.1 preview notes](docs/preview.md) · [Probe compatibility](docs/rattleprobe-v0.1.md) · [Proof coverage](docs/proof-coverage.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md)
 
@@ -23,11 +23,17 @@ build/rattleav -i input.mp4 -c copy output.mp4
 
 ## Copy streams
 
-Choose an unused output name on a Linux filesystem that supports linking `O_TMPFILE` files. Keep the input unchanged during the copy. The [writer](docs/writer.md) checks all tracks before writing. The CLI publishes the complete file in one step. Unsupported tracks stop the operation. The output can have different offsets and interleaving, and the writer drops unrecognized metadata. See the [copy examples and exit codes](docs/copy.md).
+Choose an unused output name on a Linux filesystem that supports linking `O_TMPFILE` files. Keep the input unchanged during the copy. The [writer](docs/writer.md) checks all track headers and validates the selected tracks before publishing the complete file in one step. The output can have different offsets and interleaving, and the writer drops unrecognized metadata. See the [copy examples and exit codes](docs/copy.md).
+
+The default copies all tracks. To select or reorder streams, repeat `-map 0:N` with distinct zero-based indices from `rattleprobe -show_streams`. This example copies the second stream first, then the first stream.
+
+```sh
+build/rattleav -i input.mp4 -map 0:1 -map 0:0 -c copy reversed.mp4
+```
 
 The [sample index](docs/index.md) finds each byte range. The [packet iterator](docs/packets.md) associates it with timestamps, duration and keyframe status.
 
-To check a copy independently, install ffprobe and run the command below. The [round-trip guide](docs/roundtrip.md) explains the proof of sample order and payload preservation and which conditions the tests check.
+To check a default all-track copy independently, install ffprobe and run the command below. The [round-trip guide](docs/roundtrip.md) explains the proof of sample order and payload preservation and which conditions the tests check.
 
 ```sh
 python3 -B fixtures/roundtrip.py input.mp4 output.mp4

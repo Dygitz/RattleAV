@@ -1,6 +1,6 @@
 # Copy MP4 streams
 
-Use `rattleav` to put every supported track in a new MP4 without decoding or re-encoding its samples. The [writer](writer.md) rebuilds the container and may drop ancillary metadata. The result can have different file bytes, sample addresses and interleaving. Keep the input stable until copying finishes.
+Use `rattleav` to put all or selected supported tracks in a new MP4 without decoding or re-encoding its samples. The [writer](writer.md) rebuilds the container and may drop ancillary metadata. The result can have different file bytes, sample addresses and interleaving. Keep the input stable until copying finishes.
 
 ## Run
 
@@ -14,16 +14,42 @@ build/rattleav -i fixtures/generated/pair-end.mp4 -c copy build/both.mp4
 build/rattleprobe -show_streams build/both.mp4
 ```
 
-Use `-i INPUT -c copy OUTPUT` for MP4 stream copy. The CLI also accepts standalone `--help`, [HLS packaging](hls.md) and [FLAC conversion](flac.md). Both paths must be local UTF-8 paths. Use `./-input.mp4` for a name starting with a dash. The runtime needs no FFmpeg installation. There is no overwrite flag, per-track selection or encoder.
+Use `-i INPUT -c copy OUTPUT` to copy all tracks in movie order. The CLI also accepts standalone `--help`, [HLS packaging](hls.md) and [FLAC conversion](flac.md). Both paths must be local UTF-8 paths. Use `./-input.mp4` for a name starting with a dash. The runtime needs no FFmpeg installation. There is no overwrite flag or encoder.
+
+## Select tracks
+
+Read the zero-based `index` values in `rattleprobe -show_streams`. Put one
+`-map 0:N` per desired stream after the input and before `-c copy`. The
+first zero names the sole input. N is a decimal index in that file.
+It differs from the permanent MP4 track ID, which stays with the track.
+For the audio-first fixture, stream 0 is audio and stream 1 is video.
+
+```sh
+build/rattleprobe -show_streams fixtures/generated/audio-first.mp4
+build/rattleav -i fixtures/generated/audio-first.mp4 -map 0:1 -c copy build/only-video.mp4
+build/rattleav -i fixtures/generated/audio-first.mp4 -map 0:1 -map 0:0 -c copy build/video-first.mp4
+```
+
+Map order is output order. Selecting a subset updates the movie duration
+to the longest retained track duration on the movie clock. An unknown
+retained duration makes the new movie duration unknown. Each track keeps
+its edit list, timestamps, sample bytes and codec configuration.
+
+Selectors must be distinct, in range and explicit. Wildcards, stream
+types and negative indices are unsupported. Mapping is available only
+for ordinary MP4 stream copy. All source track headers must parse, even
+when selecting a subset. Codec and sample tables are checked only on
+the requested tracks. An omitted audio or video track may therefore use
+an unsupported codec, but a subtitle handler still rejects the file.
 
 ## Exit status
 
-A successful copy is quiet. Help goes to stdout. An error prints one diagnostic to stderr and stops the entire copy. For track-specific errors the track number starts at one in movie order, independent of its stored ID.
+A successful copy is quiet. Help goes to stdout. An error prints one diagnostic to stderr and stops the entire copy. For track-specific errors the track number starts at one in source movie order, independent of its stored ID.
 
 | Exit | Category | Examples |
 | ---: | --- | --- |
 | 0 | Success | Copy published or help printed |
-| 2 | Usage | Extra arguments, missing path, `-c libx264`, `-c:v copy` |
+| 2 | Usage | Invalid or repeated map, missing path, `-c libx264`, `-c:v copy` |
 | 3 | I/O | Missing input, existing destination, unsupported staging filesystem, write or sync failure |
 | 4 | Malformed | Truncated MP4, inconsistent sample counts, range outside media |
 | 5 | Unsupported | URL, stdin, named pipe, unsupported codec, track or layout |
