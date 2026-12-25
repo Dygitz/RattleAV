@@ -1,0 +1,14 @@
+mod inflate;
+use std::io::{self, Write};
+
+#[unconfined]
+fn main() -> u8 {
+    let Some(path) = std::env::args().nth(1) else { return 2 };
+    let Ok(data) = std::fs::read(path) else { return 3 };
+    if data.len() < 4 { return 2; }
+    let expected = u32::from_be_bytes([data[0],data[1],data[2],data[3]]) as usize;
+    match inflate::decode(&data[4..], expected) {
+        Ok(v) => if io::stdout().write_all(&v).is_ok() { 0 } else { 3 },
+        Err(e) => { eprintln!("{:?}", e); 1 },
+    }
+}

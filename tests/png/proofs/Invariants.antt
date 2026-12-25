@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.png.crate.given use png-unfilter-given
+from Rattle.png.specs use inverse, neighbors
+from std.Path use ◌≡◌
+from std.List use []
+
+abbrev pub png-unfilter {𝓁} : png-unfilter-given {𝓁, _}
+png-unfilter = record {
+  loop-b = λ now. let f = neighbors now.kind now.step now.above.now in
+      inverse f now.row.old now.b-iterator ≡ inverse f [] now.bytes.now;
+}

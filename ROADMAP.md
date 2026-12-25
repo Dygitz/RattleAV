@@ -4,7 +4,11 @@ Use [rattleprobe](docs/preview.md) to inspect a local MP4 and [rattleav](docs/co
 
 ## Where to start
 
-The next milestone is decoding and transforming media. [#22](https://github.com/Dygitz/RattleAV/issues/22) defines checked layouts for audio buffers and image planes. The WAV reader, PNG decoder and reference scaler can then build on those layouts independently.
+The [shared layouts](docs/layout.md) support [PCM WAV](docs/wav.md) and
+[truecolor PNG](docs/png.md). The remaining v0.3 work can proceed in parallel.
+[#25](https://github.com/Dygitz/RattleAV/issues/25) compares a vectorized
+scaler with a reference implementation. [#26](https://github.com/Dygitz/RattleAV/issues/26)
+decodes a lossless FLAC subset to PCM.
 
 ## [v0.1 · Inspect MP4 files](https://github.com/Dygitz/RattleAV/milestone/1)
 

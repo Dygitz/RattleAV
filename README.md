@@ -98,7 +98,13 @@ packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.
 
 The [WAV reader and writer](docs/wav.md) handle mono and stereo 16-bit
 little-endian PCM. The reader borrows the input samples and the writer
-returns a new RIFF file. These are library functions.
+returns a new RIFF file.
+
+The [PNG decoder](docs/png.md) returns packed RGB or RGBA pixels from
+non-interlaced 8-bit truecolor images. It supports all five scanline
+filters and includes a [bounded zlib decoder](docs/inflate.md).
+
+WAV and PNG are library APIs. The two command-line tools still target MP4.
 
 ## Proofs, tests and performance
 

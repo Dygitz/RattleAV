@@ -1,0 +1,259 @@
+//! Decode a bounded, non-interlaced, 8-bit truecolor PNG into a packed RGB or RGBA plane.
+use crate::{inflate, layout, reader};
+
+pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+const SIDE: usize = 16384;
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    Malformed,
+    Unsupported,
+    Limit,
+    Checksum,
+    Compressed,
+}
+
+#[derive(Drop)]
+pub struct Image {
+    pub plane: layout::Plane,
+    pub pixels: Vec<u8>,
+}
+
+#[never_panics]
+fn crc(bytes: &[u8]) -> u32 {
+    let mut value = u32::MAX;
+    for byte in bytes {
+        value ^= *byte as u32;
+        for _ in 0..8 {
+            let feedback = if value & 1 == 1 { 0xedb8_8320 } else { 0 };
+            value = (value >> 1) ^ feedback;
+        }
+    }
+    !value
+}
+
+#[derive(Clone, Copy)]
+struct Chunk {
+    tag: u32,
+    start: usize,
+    end: usize,
+    next: usize,
+}
+
+#[total]
+fn letter(b: u8) -> bool {
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+}
+
+/// Check lengths, type letters, reserved bit and CRC even for skipped chunks.
+#[never_panics]
+fn chunk(input: &[u8], pos: usize) -> Result<Chunk, Error>
+    ensures {
+        (c : _) → result ≡ Ok c →
+        (c.start ≡ pos + 8) × (c.start ≤ c.end) × (c.next ≡ c.end + 4)
+        × (c.next ≤ length input.now)
+    }
+{
+    let (n, name) = reader::read_u32(input, pos).map_err(|_| Error::Malformed)?;
+    if n > 0x7fff_ffff { return Err(Error::Malformed); }
+    let (tag, start) = reader::read_u32(input, name).map_err(|_| Error::Malformed)?;
+    for b in tag.to_be_bytes() {
+        if !letter(b) { return Err(Error::Malformed); }
+    }
+    if tag & 0x0000_2000 != 0 { return Err(Error::Malformed); }
+    let end = reader::skip(input, start, n as usize).map_err(|_| Error::Malformed)?;
+    let (expected, next) = reader::read_u32(input, end).map_err(|_| Error::Malformed)?;
+    if expected != crc(&input[name..end]) { return Err(Error::Checksum); }
+    Ok(Chunk { tag, start, end, next })
+}
+
+#[total]
+fn header(data: &[u8]) -> Result<layout::Plane, Error>
+    ensures {
+        (p : _) → result ≡ Ok p →
+        (0 < p.stride) × (p.stride ≡ p.row_bytes)
+        × (p.extent + p.height ≤ types.png-MAX_BYTES)
+    }
+{
+    if data.len() != 13 { return Err(Error::Malformed); }
+    let (w, _) = reader::read_u32(data, 0).map_err(|_| Error::Malformed)?;
+    let (h, _) = reader::read_u32(data, 4).map_err(|_| Error::Malformed)?;
+    let width = w as usize;
+    let height = h as usize;
+    if width == 0 || height == 0 { return Err(Error::Malformed); }
+    if width > SIDE || height > SIDE { return Err(Error::Limit); }
+    if data[8] != 8 || data[10] != 0 || data[11] != 0 || data[12] != 0 {
+        return Err(Error::Unsupported);
+    }
+    let (format, step) = match data[9] {
+        2 => (layout::Pixel::Rgb8, 3usize),
+        6 => (layout::Pixel::Rgba8, 4usize),
+        _ => return Err(Error::Unsupported),
+    };
+    let stride = width * step;
+    let plane = layout::packed(width, height, stride, format, MAX_BYTES - height)
+        .map_err(|_| Error::Limit)?;
+    if plane.stride == 0 || plane.stride != plane.row_bytes { return Err(Error::Malformed); }
+    Ok(plane)
+}
+
+/// Accept exactly one IDAT run. No chunk may follow IEND.
+#[never_panics]
+fn compressed(input: &[u8], mut pos: usize) -> Result<Vec<u8>, Error> {
+    let mut data = Vec::new();
+    let mut palette = false;
+    let mut seen = false;
+    let mut ended = false;
+    loop {
+        let c = chunk(input, pos)?;
+        pos = c.next;
+        match c.tag {
+            0x49484452 => return Err(Error::Malformed), // second IHDR
+            0x504c5445 => { // optional PLTE
+                let size = c.end - c.start;
+                if palette || seen || size == 0 || size > 768 || size % 3 != 0 {
+                    return Err(Error::Malformed);
+                }
+                palette = true;
+            }
+            0x49444154 => { // IDAT
+                if ended { return Err(Error::Malformed); }
+                seen = true;
+                let size = c.end - c.start;
+                if size > MAX_BYTES || data.len() > MAX_BYTES - size { return Err(Error::Limit); }
+                data.extend_from_slice(&input[c.start..c.end]);
+            }
+            0x49454e44 => { // IEND
+                if !seen || c.start != c.end || pos != input.len() { return Err(Error::Malformed); }
+                return Ok(data);
+            }
+            // tRNS and APNG need semantics beyond static RGB/RGBA bytes.
+            0x74524e53 | 0x6163544c | 0x6663544c | 0x66644154 => return Err(Error::Unsupported),
+            _ => {
+                if c.tag & 0x2000_0000 == 0 { return Err(Error::Unsupported); }
+                if seen { ended = true; }
+            }
+        }
+    }
+}
+
+#[total]
+fn distance(a: u16, b: u16) -> u16
+    ensures { result ≡ specs.distance a b }
+{
+    if a >= b { a - b } else { b - a }
+}
+
+#[total]
+fn paeth(a: u8, b: u8, c: u8) -> u8
+    ensures { result ≡ specs.paeth a b c }
+{
+    let da = distance(b as u16, c as u16);
+    let db = distance(a as u16, c as u16);
+    let dc = distance(a as u16 + b as u16, 2 * c as u16);
+    if da <= db {
+        if da <= dc { a } else { c }
+    } else if db <= dc { b } else { c }
+}
+
+#[total]
+fn predict(kind: u8, a: u8, b: u8, c: u8) -> u8
+    ensures { result ≡ specs.predict kind a b c }
+{
+    match kind {
+        0 => 0,
+        1 => a,
+        2 => b,
+        3 => ((a as u16 + b as u16) / 2) as u8,
+        _ => paeth(a, b, c),
+    }
+}
+
+#[total]
+fn restore(residual: u8, p: u8) -> u8
+    ensures { result ≡ specs.restore residual p }
+{
+    ((residual as u16 + p as u16) % 256) as u8
+}
+
+#[total]
+fn at(row: &[u8], i: usize) -> u8
+    ensures { result ≡ specs.get_or row.now i 0 }
+{
+    if i < row.len() { row[i] } else { 0 }
+}
+
+#[never_panics]
+fn reconstruct(row: &mut Vec<u8>, above: &[u8], kind: u8, step: usize, residual: u8)
+    ensures {
+        row.new ≡ row.old ++ [ specs.restore residual (specs.neighbors kind step above.now row.old) ]
+    }
+{
+    let i = row.len();
+    let left = if i >= step { at(row, i - step) } else { 0 };
+    let up = at(above, i);
+    let corner = if i >= step { at(above, i - step) } else { 0 };
+    row.push(restore(residual, predict(kind, left, up, corner)));
+}
+
+/// The loop's invariant states that finishing the remaining suffix from
+/// this prefix gives exactly the inverse filter on the whole input row.
+#[never_panics]
+fn unfilter(row: &mut Vec<u8>, above: &[u8], kind: u8, step: usize, bytes: &[u8])
+    ensures { row.new ≡ specs.inverse (specs.neighbors kind step above.now) [] bytes.now }
+{
+    row.clear();
+    for &b in bytes {
+        reconstruct(row, above, kind, step, b);
+    }
+}
+
+#[never_panics]
+fn scanlines(plane: layout::Plane, filtered: &[u8]) -> Result<Image, Error>
+    ensures {
+        (image : _) → result ≡ Ok image →
+        (image.plane ≡ plane) × (length image.pixels ≡ plane.extent)
+    }
+{
+    if plane.extent > MAX_BYTES || plane.stride > MAX_BYTES { return Err(Error::Limit); }
+    let mut pixels = Vec::with_capacity(plane.extent);
+    let mut row = Vec::with_capacity(plane.stride);
+    let mut pos = 0usize;
+    for _ in 0..plane.height {
+        let (kind, start) = reader::read_u8(filtered, pos).map_err(|_| Error::Malformed)?;
+        if kind > 4 { return Err(Error::Malformed); }
+        let (bytes, next) = reader::take(filtered, start, plane.stride).map_err(|_| Error::Malformed)?;
+        pos = next;
+        let n = pixels.len();
+        let above = if n == 0 { &pixels[..] } else {
+            if n < plane.stride { return Err(Error::Malformed); }
+            &pixels[n - plane.stride..]
+        };
+        unfilter(&mut row, above, kind, plane.pixel_bytes, bytes);
+        if row.len() != plane.stride || n > MAX_BYTES - plane.stride { return Err(Error::Malformed); }
+        pixels.extend_from_slice(&row);
+    }
+    if pos != filtered.len() || pixels.len() != plane.extent { return Err(Error::Malformed); }
+    Ok(Image { plane, pixels })
+}
+
+#[never_panics]
+pub fn decode(input: &[u8]) -> Result<Image, Error>
+    ensures {
+        (image : _) → result ≡ Ok image →
+        (length image.pixels ≡ image.plane.extent) × (image.plane.stride ≡ image.plane.row_bytes)
+        × (image.plane.extent + image.plane.height ≤ types.png-MAX_BYTES)
+    }
+{
+    if input.len() > MAX_BYTES { return Err(Error::Limit); }
+    let (signature, pos) = reader::read_u64(input, 0).map_err(|_| Error::Malformed)?;
+    if signature != 0x89504e470d0a1a0a { return Err(Error::Malformed); }
+    let first = chunk(input, pos)?;
+    if first.tag != 0x49484452 { return Err(Error::Malformed); }
+    let plane = header(&input[first.start..first.end])?;
+    let data = compressed(input, first.next)?;
+    let expected = plane.extent + plane.height;
+    let filtered = inflate::decode(&data, expected).map_err(|_| Error::Compressed)?;
+    if filtered.len() != expected { return Err(Error::Compressed); }
+    scanlines(plane, &filtered)
+}

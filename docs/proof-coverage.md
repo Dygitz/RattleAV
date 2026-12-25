@@ -1,4 +1,4 @@
-# What the MP4 reader and writer prove
+# RattleAV proof coverage
 
 The parser proves local properties such as exact byte order, bounded reads
 and integer rounding. A file can satisfy all those checks and still declare
@@ -31,6 +31,18 @@ contracts.
 python3 fixtures/generate.py
 RATTLE_FIXTURES=fixtures/generated bash scripts/verify-smoke.sh
 ```
+
+## Audio and image libraries
+
+| Module | Checked property | Independent check |
+| --- | --- | --- |
+| [Layouts](layout.md) | Every in-range element fits its row and backing storage under the constructor bounds. | [Boundary cases](../tests/layout/main.rt) include the final pixel of odd-sized chroma planes. |
+| [PCM WAV](wav.md) | Canonical encoding followed by the specified chunk reads recovers sample bytes, rate and channel count. | [Python wave](../tests/wav/check.py) and [FFmpeg](../tests/wav/reference.py) compare PCM bytes in both directions. |
+| [PNG](png.md) | The executable row loop implements the inverse filter. For each filter the inverse recovers any valid forward-filtered row given the same neighbors. | [FFmpeg](../tests/png/check.py) decodes the generated RGB and RGBA cases. |
+| [DEFLATE](inflate.md) | Successful decoding yields exactly the requested length. The bit cursor stays within its input. | [Python zlib](../tests/inflate/check.py) supplies stored, fixed and dynamic blocks. |
+
+The linked guides describe which parsing, validation and file operations
+remain outside each theorem. FFmpeg comparisons run when fixtures are enabled.
 
 ## Contract map
 
