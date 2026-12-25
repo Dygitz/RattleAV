@@ -143,6 +143,12 @@ timestamps and sync flags by track. Call `fragments::read` for a joined file or
 `fragments::read_segments` for separate initialization and media files.
 The probe and MP4-to-MP4 copy commands still require unfragmented MP4.
 
+The [Baseline H.264 access reader](docs/access.md) streams one compressed
+picture at a time from a selected MP4 video track. It exposes timestamps,
+frame IDs, crop dimensions and bounded slice data for the decoder. This
+library interface handles progressive IDR and P pictures up to 1920 × 1088
+coded pixels. It does not reconstruct pixels.
+
 The [H.264 intra decoder](docs/intra.md) accepts a single Annex B IDR picture
 in a small Constrained Baseline subset. `intra::decode` returns 8-bit Y, Cb
 and Cr planes at 4:2:0 sampling for pictures up to 128 × 128 pixels.
@@ -151,7 +157,7 @@ The [experimental intra encoder](docs/encoder.md) accepts one such picture
 with dimensions divisible by 16. It can store every sample exactly or
 try DC prediction with a maximum error of eight sample values.
 See the [size, quality and CPU measurements](docs/encoder.md#measurements)
-before choosing a mode. Both video experiments are library APIs.
+before choosing a mode. The video experiments are library APIs.
 
 The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
 packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.

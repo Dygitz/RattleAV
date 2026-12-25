@@ -39,7 +39,7 @@ pub struct Video {
 /// For 4:2:0, two samples per crop unit along either axis. On the vertical
 /// axis of a field-capable sequence, both map units and crop units double.
 #[total]
-fn dimension(last: u32, before: u32, after: u32, double: bool) -> Result<u32, Error>
+pub(crate) fn dimension(last: u32, before: u32, after: u32, double: bool) -> Result<u32, Error>
     ensures {
         (pixels : _) → result ≡ Ok pixels →
         (0 < pixels) × (pixels ≤ 4294967295)
@@ -219,7 +219,7 @@ impl Bits<'_> {
     /// Consume optional video usability information so a short SPS cannot
     /// masquerade as a complete one merely by reaching the crop offsets.
     #[never_panics]
-    fn vui(&mut self) -> Result<(), Error> {
+    pub(crate) fn vui(&mut self) -> Result<(), Error> {
         if self.bit()? && self.bits(8)? == 255 {
             self.bits(32)?; // extended sample aspect ratio
         }
@@ -394,7 +394,7 @@ fn sequence(rbsp: &[u8], header: &[u8; 6]) -> Result<(Video, u32), Error>
 /// is independently length-prefixed by a u16, regardless of the sample format.
 #[unconfined]
 #[never_panics]
-fn take(walker: &mut Walker, config: Span, at: &mut u64, bytes: &mut [u8]) -> Result<(), Error>
+pub(crate) fn take(walker: &mut Walker, config: Span, at: &mut u64, bytes: &mut [u8]) -> Result<(), Error>
     ensures {
         result ≡ Ok tt → (at.new ≡ at.old + length bytes.old) × (config.start + at.new ≤ config.end)
     }
@@ -409,7 +409,7 @@ fn take(walker: &mut Walker, config: Span, at: &mut u64, bytes: &mut [u8]) -> Re
 
 #[unconfined]
 #[never_panics]
-fn parameter(walker: &mut Walker, config: Span, at: &mut u64, kind: u8) -> Result<Vec<u8>, Error> {
+pub(crate) fn parameter(walker: &mut Walker, config: Span, at: &mut u64, kind: u8) -> Result<Vec<u8>, Error> {
     let mut prefix = [0u8; 2];
     take(walker, config, at, &mut prefix)?;
     let size = u16::from_be_bytes(prefix) as usize;

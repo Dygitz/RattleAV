@@ -74,6 +74,15 @@ the accepted tick rate times the tick period in nanoseconds is one billion.
 Tests check field decoding, track selection and JSON output. The probe
 skips Cluster payloads and makes no claim about media block validity.
 
+## H.264 access units
+
+The [access reader](access.md) proves that a successful NAL read advances
+to the end of a nonempty range inside the MP4 sample. The slice data
+interval starts after the parsed header and ends before the end of the
+unescaped bytes. [Reference checks](../tests/access_units/check.py) compare
+packet positions, clocks, frame identifiers and slice boundaries with
+ffprobe and FFmpeg. Macroblock coverage remains a decoder obligation.
+
 ## H.264 intra reconstruction
 
 The [intra decoder](intra.md) checks cursor progress, dimensions, rounded

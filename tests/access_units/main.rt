@@ -1,0 +1,61 @@
+//! Print decoded header fields only after checking a whole access unit.
+mod reader;
+mod boxes;
+mod movie;
+mod sample;
+mod avc;
+mod index;
+mod timing;
+mod packets;
+mod access;
+
+use std::fs::File;
+use boxes::Walker;
+
+#[unconfined]
+fn inspect(w: &mut Walker, scale: u32, track: &movie::Track) -> Result<(), access::Error> {
+    let mut stream = access::read(w, scale, track)?;
+    loop {
+        let unit = match stream.next(w) {
+            Ok(Some(u)) => u,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                if !matches!(stream.next(w), Err(access::Error::Failed)) {
+                    panic!("continued after a bad sample");
+                }
+                return Err(e);
+            }
+        };
+        let c = unit.config;
+        println!("config {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            c.track, c.timescale, c.level, c.sps, c.pps, c.frame_bits, c.length_bytes,
+            c.coded_width, c.coded_height, c.left, c.top, c.width, c.height,
+            c.initial_qp, c.chroma_offset);
+        let p = &unit.packet;
+        println!("packet {} {} {} {} {} {}", p.dts, p.pts, p.duration,
+                 if p.sync { 1 } else { 0 }, p.sample.offset, p.sample.size);
+        for n in &unit.nals {
+            println!("nal {} {} {}", n.start, n.end, n.header);
+        }
+        for s in &unit.slices {
+            println!("slice {} {} {} {} {} {} {} {} {} {} {}", s.nal.start, s.nal.end,
+                     s.first_mb, s.frame_num, s.idr_pic_id.unwrap_or(65536), s.qp,
+                     s.disable_filter, s.alpha_div2, s.beta_div2, s.start_bit, s.end_bit);
+        }
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let path = std::env::args().nth(1).unwrap();
+    let mut walker = Walker::new(File::open(path).unwrap()).unwrap();
+    let m = movie::read(&mut walker).unwrap();
+    for track in &m.tracks {
+        if track.handler != movie::VIDE { continue; }
+        if let Err(e) = inspect(&mut walker, m.timescale, track) {
+            eprintln!("{:?}", e);
+            return 1;
+        }
+    }
+    0
+}
