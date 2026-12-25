@@ -1,0 +1,196 @@
+//! Progressive H.264 prediction from reconstructed, unfiltered pixels.
+//! The caller resolves slice availability and 4x4 decoding order.
+use crate::avc::Error;
+
+#[total]
+fn address(x: usize, y: usize, stride: usize, len: usize) -> Result<usize, Error>
+    ensures {
+        (i : _) → result ≡ Ok i → (x < stride) × (i ≡ y * stride + x) × (i < len)
+    }
+{
+    if x >= stride { return Err(Error::Malformed); }
+    let i = y.checked_mul(stride).and_then(|n| n.checked_add(x)).ok_or(Error::Malformed)?;
+    if i >= len { return Err(Error::Malformed); }
+    Ok(i)
+}
+
+#[total]
+fn half(a: u8, b: u8) -> u8
+    ensures { result ≡ (a + b + 1) / 2 }
+{
+    ((a as u16 + b as u16 + 1) / 2) as u8
+}
+
+#[total]
+fn blend(a: u8, b: u8, c: u8) -> u8
+    ensures { result ≡ (a + 2 * b + c + 2) / 4 }
+{
+    ((a as u16 + 2 * b as u16 + c as u16 + 2) / 4) as u8
+}
+
+// Index zero of both edges is the corner. Positive indices count away
+// from the corner. Transposing the two edges gives horizontal-down.
+#[total]
+fn tilt(t: &[u8; 17], l: &[u8; 17], i: usize, j: usize) -> Result<u8, Error> {
+    if i >= 4 || j >= 4 { return Err(Error::Malformed); }
+    if 2 * i >= j {
+        let k = (2 * i - j) / 2;
+        if j % 2 == 0 { return Ok(half(t[k], t[k+1])); }
+        return Ok(blend(t[k], t[k+1], t[k+2]));
+    }
+    let k = j - 2 * i;
+    if k == 1 { return Ok(blend(t[1], t[0], l[1])); }
+    Ok(blend(l[k-2], l[k-1], l[k]))
+}
+
+#[total]
+fn diagonal(t: &[u8; 17], l: &[u8; 17], i: usize, j: usize, mode: u8) -> Result<u8, Error> {
+    if i >= 4 || j >= 4 { return Err(Error::Malformed); }
+    match mode {
+        3 => {
+            let k = i + j + 1;
+            Ok(blend(t[k], t[k+1], t[k+2]))
+        }
+        4 => {
+            if i == j { return Ok(blend(t[1], t[0], l[1])); }
+            if i > j {
+                let k = i - j;
+                return Ok(blend(t[k-1], t[k], t[k+1]));
+            }
+            let k = j - i;
+            Ok(blend(l[k-1], l[k], l[k+1]))
+        }
+        5 => tilt(t, l, i, j),
+        6 => tilt(l, t, j, i),
+        7 => {
+            let k = 1 + i + j / 2;
+            if j % 2 == 0 { Ok(half(t[k], t[k+1])) }
+            else { Ok(blend(t[k], t[k+1], t[k+2])) }
+        }
+        8 => {
+            let k = 1 + j + i / 2;
+            if i % 2 == 0 { Ok(half(l[k], l[k+1])) }
+            else { Ok(blend(l[k], l[k+1], l[k+2])) }
+        }
+        _ => Err(Error::Malformed),
+    }
+}
+
+#[never_panics]
+fn mean(t: &[u8; 17], l: &[u8; 17], dx: usize, dy: usize, n: usize, top: bool, left: bool)
+    -> Result<u8, Error>
+{
+    if !top && !left { return Ok(128); }
+    if !matches!(n, 4 | 16) || dx > 16 - n || dy > 16 - n { return Err(Error::Malformed); }
+    let mut sum = 0u16;
+    for k in 1..n+1 {
+        if sum > 8160 { return Err(Error::Malformed); }
+        if top { sum += t[dx+k] as u16; }
+        if left { sum += l[dy+k] as u16; }
+    }
+    let count = if top && left { 2*n } else { n };
+    let v = (sum as usize + count/2) / count;
+    if v > 255 { return Err(Error::Malformed); }
+    Ok(v as u8)
+}
+
+#[never_panics]
+fn slope(edge: &[u8; 17], mid: usize) -> Result<i16, Error>
+    ensures {
+        (v : _) → result ≡ Ok v → (pos 0 -ℤ pos 1400 ≤ℤ v) × (v ≤ℤ pos 1400)
+    }
+{
+    if mid != 4 && mid != 8 { return Err(Error::Malformed); }
+    let mut h = 0i32;
+    for k in 1..mid+1 {
+        if h < -9180 || h > 9180 { return Err(Error::Malformed); }
+        h += k as i32 * (edge[mid+k] as i32 - edge[mid-k] as i32);
+    }
+    if h < -9180 || h > 9180 { return Err(Error::Malformed); }
+    let v = if mid == 4 { (17*h + 16) >> 5 } else { (5*h + 32) >> 6 };
+    if v < -1400 || v > 1400 { return Err(Error::Malformed); }
+    Ok(v as i16)
+}
+
+#[total]
+fn clip(v: i32) -> u8
+    ensures { v <ℤ pos 0 → result ≡ 0 }
+    ensures { pos 255 <ℤ v → result ≡ 255 }
+    ensures { pos 0 ≤ℤ v → v ≤ℤ pos 255 → pos result ≡ v }
+{
+    if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 }
+}
+
+/// Write the predictor only. Sizes 4 and 16 use luma mode numbers, size 8
+/// uses chroma mode numbers. right indicates the 4x4 above-right samples.
+#[never_panics]
+pub(crate) fn fill(plane: &mut [u8], stride: usize, x: usize, y: usize, size: usize,
+                   mode: u8, left: bool, top: bool, corner: bool, right: bool)
+    -> Result<(), Error>
+{
+    if !matches!(size, 4 | 8 | 16) || x >= 1920 || y >= 1088 ||
+       (size != 4 && mode > 3) || mode > 8 { return Err(Error::Malformed); }
+    // Normalize chroma to the luma mode numbers 0 vertical, 1 horizontal, 2 DC.
+    let m = if size == 8 && mode <= 2 { 2 - mode } else { mode };
+    let flat = m == 3 && size != 4;
+    let both = flat || matches!(m, 4 | 5 | 6);
+    if (both && (!top || !left || !corner)) ||
+       (!top && matches!(m, 0 | 3 | 7)) || (!left && matches!(m, 1 | 8)) ||
+       (top && y == 0) || (left && x == 0) { return Err(Error::Malformed); }
+    address(x + size - 1, y + size - 1, stride, plane.len())?;
+    let mut t = [0u8; 17];
+    let mut l = [0u8; 17];
+    if both {
+        if x == 0 || y == 0 { return Err(Error::Malformed); }
+        t[0] = plane[address(x-1, y-1, stride, plane.len())?];
+        l[0] = t[0];
+    }
+    for k in 0..size {
+        if top && y > 0 { t[k+1] = plane[address(x+k, y-1, stride, plane.len())?]; }
+        if left && x > 0 { l[k+1] = plane[address(x-1, y+k, stride, plane.len())?]; }
+    }
+    if size == 4 {
+        // Replicate unavailable above-right samples and extend the endpoints
+        // for diagonal down-left and horizontal-up at the end of the row.
+        for k in 4..8 {
+            t[k+1] = if top && right && y > 0 && (m == 3 || m == 7) {
+                plane[address(x+k, y-1, stride, plane.len())?]
+            } else { t[4] };
+            l[k+1] = l[4];
+        }
+        t[9] = t[8];
+    }
+    let mut dc = [128u8; 4];
+    if m == 2 {
+        if size == 8 {
+            dc[0] = mean(&t, &l, 0, 0, 4, top, left)?;
+            dc[1] = mean(&t, &l, 4, 0, 4, top, left && !top)?;
+            dc[2] = mean(&t, &l, 0, 4, 4, top && !left, left)?;
+            dc[3] = mean(&t, &l, 4, 4, 4, top, left)?;
+        } else {
+            dc[0] = mean(&t, &l, 0, 0, size, top, left)?;
+        }
+    }
+    let a = 16 * (t[size] as i32 + l[size] as i32) + 16;
+    let b = if flat { slope(&t, size/2)? } else { 0 };
+    let c = if flat { slope(&l, size/2)? } else { 0 };
+    let center = size as i32 / 2 - 1;
+    for j in 0..size {
+        for i in 0..size {
+            let value = match m {
+                0 => t[i+1],
+                1 => l[j+1],
+                2 => dc[if size == 8 { (j/4)*2 + i/4 } else { 0 }],
+                3 if flat => {
+                    let row = a + c as i32 * (j as i32 - center);
+                    let v = row.checked_add(b as i32 * (i as i32 - center)).ok_or(Error::Malformed)?;
+                    clip(v >> 5)
+                }
+                _ => diagonal(&t, &l, i, j, m)?,
+            };
+            let pos = address(x+i, y+j, stride, plane.len())?;
+            plane[pos] = value;
+        }
+    }
+    Ok(())
+}

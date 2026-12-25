@@ -125,6 +125,8 @@ def synthetic(exe, path):
                 P + b"\0", prefix(vcl(3, idr=False)), prefix(vcl(1, idr=False, marking="001")),
                 prefix(vcl(1, idr=False, pps=2)), IDR):
         reject(movie(IDR, bad), 1)
+    reject(movie(IDR, P, config=record(sequence(poc=2, refs=0))), 1)
+    reject(movie(IDR, config=record(sequence(poc=2, refs=2))))
     reject(movie(P, sync=()))
     reject(movie(IDR, sync=()))
     print(f"Checked AVC length widths, crop, frame wrap, multiple slices and {rejected} rejections.")

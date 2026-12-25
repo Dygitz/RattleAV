@@ -93,7 +93,16 @@ checks the decoded coefficients and bit positions. [Block tests](../tests/transf
 compare signed corrections with a separate integer model and pixels with
 FFmpeg. Callers provide neighbor counts, block modes and predictions.
 
-## H.264 intra reconstruction
+## Progressive H.264 pictures
+
+The [picture decoder](picture.md) checks slice ranges, raster positions
+and the bounds of reference reads. The [predictors](../src/predict.rt)
+prove rounding and clipping properties. The [filter](../src/deblock.rt)
+checks edge addresses and threshold indices. [Whole-picture tests](../tests/picture/check.py)
+compare all visible samples with FFmpeg. Complete decoding equivalence
+remains a test claim.
+
+## Single-picture Annex B experiment
 
 The [intra decoder](intra.md) checks cursor progress, dimensions, rounded
 means, clipping, individual plane writes and returned plane lengths.
