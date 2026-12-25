@@ -1,8 +1,8 @@
 # RattleAV
 
-**RattleAV** inspects local MP4 files, copies compressed tracks into new MP4s and decodes a subset of FLAC to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
+**RattleAV** inspects local MP4 and WebM files, copies compressed tracks into new MP4s and decodes a subset of FLAC to WAV. Both commands are written in [Rattle](https://github.com/anthropics/rattle), with contracts in AnTT.
 
-- `rattleprobe` prints track metadata, dimensions and declared durations as JSON. It seeks past media payloads and handles movie headers at either end.
+- `rattleprobe` prints track metadata as JSON and seeks past media payloads. It reads MP4 movie headers at either end of a file and [VP9 and Opus tracks in WebM](docs/webm.md).
 - [`rattleav`](docs/copy.md) copies every supported H.264 and AAC-LC track without re-encoding. It also [converts FLAC to PCM16 WAV](docs/flac.md). Both operations refuse to overwrite an existing path.
 
 [v0.1 preview notes](docs/preview.md) · [Probe compatibility](docs/rattleprobe-v0.1.md) · [Proof coverage](docs/proof-coverage.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md)
@@ -17,6 +17,7 @@ cd RattleAV
 bash scripts/build.sh
 build/rattleprobe --help
 build/rattleprobe -show_streams input.mp4
+build/rattleprobe -show_streams input.webm
 build/rattleav -i input.mp4 -c copy output.mp4
 ```
 
@@ -74,7 +75,11 @@ The example has one second of video and stereo audio. The two clocks use differe
 }
 ```
 
-### Supported files and fields
+### WebM files and fields
+
+Use a finite WebM segment with VP9 video or mono or stereo Opus audio, or both. The [WebM guide](docs/webm.md) lists the supported fields and size limits. The probe reports track numbers as hexadecimal IDs and derives each time base from the segment clock. It omits WebM durations.
+
+### MP4 files and fields
 
 Use a seekable, unencrypted, non-fragmented MP4 with local media. The probe accepts multiple [H.264](docs/avc.md) and [AAC-LC](docs/aac.md) tracks in any order. Select one or both sections. Each selector validates every track. Use `--` before a path beginning with a dash.
 

@@ -7,6 +7,7 @@ mod index;
 mod timing;
 mod packets;
 mod probe;
+mod webm;
 mod aac;
 mod avc;
 mod writer;

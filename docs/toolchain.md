@@ -88,6 +88,9 @@ The script then verifies and links [rattleprobe](../src/main.rt).
 [CLI tests](../tests/cli.py) invoke this executable with an empty `PATH`.
 They cover argument parsing, JSON escaping, unknown durations, exact
 selector output, non-seekable input and errors in later tracks.
+The [WebM tests](../tests/test_webm.py) exercise EBML bounds and track
+metadata. With fixtures enabled, they also require FFmpeg with libvpx-vp9
+and libopus to generate WebM files for comparison with ffprobe.
 
 Finally, the script verifies and links [rattleav](../copy/main.rt).
 The [copy tests](../tests/stream_copy.py) cover unsupported options and tracks,

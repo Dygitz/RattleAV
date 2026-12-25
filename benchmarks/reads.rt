@@ -7,6 +7,7 @@ mod timing;
 mod aac;
 mod avc;
 mod probe;
+mod webm;
 mod json;
 
 use std::fs::File;

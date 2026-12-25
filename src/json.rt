@@ -1,5 +1,5 @@
 //! Render only after all input has been inspected. No partial JSON on parser errors.
-use crate::probe::{Codec, Report, Stream};
+use crate::probe::{Codec, Container, Report, Stream};
 
 /// Keep non-ASCII scalar values in UTF-8. Escape all JSON control characters.
 pub fn quote(text: &str) -> String {
@@ -29,6 +29,14 @@ fn stream(out: &mut String, index: usize, item: &Stream) {
     out.push('{');
     out.push_str(&format!("\"index\":{},\"id\":\"0x{:x}\"", index, item.id));
     match item.codec {
+        Codec::Vp9(width, height) => {
+            out.push_str(",\"codec_type\":\"video\",\"codec_name\":\"vp9\"");
+            out.push_str(&format!(",\"width\":{},\"height\":{}", width, height));
+        }
+        Codec::Opus(channels) => {
+            out.push_str(",\"codec_type\":\"audio\",\"codec_name\":\"opus\"");
+            out.push_str(&format!(",\"sample_rate\":\"48000\",\"channels\":{}", channels));
+        }
         Codec::Video(video) => {
             out.push_str(",\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\"");
             out.push_str(&format!(",\"profile\":\"{}\",\"level\":{},\"width\":{},\"height\":{}",
@@ -66,7 +74,10 @@ pub fn render(report: &Report, path: &str, streams: bool, format: bool) -> Strin
         }
         out.push_str("\"format\":{");
         out.push_str(&format!("\"filename\":{},\"nb_streams\":{}", quote(path), report.streams.len()));
-        out.push_str(",\"format_name\":\"mov,mp4,m4a,3gp,3g2,mj2\"");
+        match report.container {
+            Container::Mp4 => out.push_str(",\"format_name\":\"mov,mp4,m4a,3gp,3g2,mj2\""),
+            Container::Webm => out.push_str(",\"format_name\":\"matroska,webm\""),
+        }
         if let Some(d) = report.timeline.duration {
             out.push_str(&format!(",\"duration\":\"{}\"", d.seconds()));
         }

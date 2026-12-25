@@ -7,6 +7,8 @@ use std::fs::File;
 pub enum Codec {
     Audio(aac::Audio),
     Video(avc::Video),
+    Vp9(u32, u32),
+    Opus(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -16,8 +18,15 @@ pub struct Stream {
     pub codec: Codec,
 }
 
+#[derive(Clone, Copy)]
+pub enum Container {
+    Mp4,
+    Webm,
+}
+
 #[derive(Drop)]
 pub struct Report {
+    pub container: Container,
     pub timeline: timing::Timeline,
     pub streams: Vec<Stream>,
 }
@@ -94,7 +103,7 @@ pub fn codec(walker: &mut Walker, track: &movie::Track) -> Result<Codec, Error> 
 /// distinguish a damaged MP4 header from an unrelated file format.
 #[unconfined]
 #[never_panics]
-fn check_format(walker: &mut Walker) -> Result<(), Error> {
+fn check_format(walker: &mut Walker) -> Result<Container, Error> {
     let root = walker.root();
     if root.end < 8 {
         return Err(Error::Malformed("incomplete box header"));
@@ -103,16 +112,18 @@ fn check_format(walker: &mut Walker) -> Result<(), Error> {
     walker.read_at(root, 0, &mut head).map_err(|_| Error::Io("cannot read file header"))?;
     let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
     let kind = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+    // The EBML signature is also a legal 32-bit MP4 box size. A known
+    // first box type takes precedence, including an mdat before the moov.
+    let known = matches!(kind,
+        // ftyp, moov, mdat, free, skip, wide, uuid, moof, styp
+        0x66747970 | 0x6d6f6f76 | 0x6d646174 | 0x66726565 | 0x736b6970 |
+        0x77696465 | 0x75756964 | 0x6d6f6f66 | 0x73747970);
+    if size == 0x1a45dfa3 && !known { return Ok(Container::Webm); }
     if size > 1 && (size < 8 || size as u64 > root.end) {
-        match kind {
-            // ftyp, moov, mdat, free, skip, wide, uuid, moof, styp
-            0x66747970 | 0x6d6f6f76 | 0x6d646174 | 0x66726565 | 0x736b6970 |
-            0x77696465 | 0x75756964 | 0x6d6f6f66 | 0x73747970 =>
-                return Err(Error::Malformed("invalid first box size")),
-            _ => return Err(Error::Unsupported("unrecognized file format")),
-        }
+        if known { return Err(Error::Malformed("invalid first box size")); }
+        return Err(Error::Unsupported("unrecognized file format"));
     }
-    Ok(())
+    Ok(Container::Mp4)
 }
 
 /// Read every track before returning, even if a caller only wants the count.
@@ -130,7 +141,7 @@ pub fn read(file: File) -> Result<Report, Error> {
 #[unconfined]
 #[never_panics]
 pub fn inspect(walker: &mut Walker) -> Result<Report, Error> {
-    check_format(walker)?;
+    if let Container::Webm = check_format(walker)? { return crate::webm::inspect(walker); }
     let header = movie::read(walker).map_err(movie_error)?;
     let timeline = timing::movie(&header).map_err(timing_error)?;
     let mut streams = Vec::new();
@@ -139,5 +150,5 @@ pub fn inspect(walker: &mut Walker) -> Result<Report, Error> {
         let time = timing::stream(walker, header.timescale, track).map_err(timing_error)?;
         streams.push(Stream { id: track.id, timeline: time, codec });
     }
-    Ok(Report { timeline, streams })
+    Ok(Report { container: Container::Mp4, timeline, streams })
 }
