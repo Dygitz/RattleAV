@@ -111,6 +111,10 @@ timestamps and sync flags by track. Call `fragments::read` for a joined file or
 `fragments::read_segments` for separate initialization and media files.
 The MP4 commands still require ordinary, unfragmented files.
 
+The [H.264 intra decoder](docs/intra.md) accepts a single Annex B IDR picture
+in a small Constrained Baseline subset. `intra::decode` returns 8-bit Y, Cb
+and Cr planes at 4:2:0 sampling for pictures up to 128 × 128 pixels.
+
 The [shared layouts](docs/layout.md) check byte offsets for interleaved PCM,
 packed grayscale, RGB and RGBA images, and planar YUV 4:2:0.
 

@@ -62,7 +62,7 @@ fn dimension(last: u32, before: u32, after: u32, double: bool) -> Result<u32, Er
 /// Remove emulation prevention bytes. Reject unescaped start codes and
 /// dangling or unnecessary 00 00 03 sequences before looking at any syntax.
 #[never_panics]
-fn unescape(data: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn unescape(data: &[u8]) -> Result<Vec<u8>, Error> {
     let mut rbsp = Vec::new();
     let mut zeros = 0u8;
     let mut escaped = false;
@@ -91,14 +91,14 @@ fn unescape(data: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 #[derive(Drop)]
-struct Bits<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+pub(crate) struct Bits<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl Bits<'_> {
     #[never_panics]
-    fn bit(&mut self) -> Result<bool, Error> {
+    pub(crate) fn bit(&mut self) -> Result<bool, Error> {
         let byte = *self.bytes.get(self.pos / 8).ok_or(Error::Malformed)?;
         let value = byte & (0x80u8 >> (self.pos % 8));
         self.pos = self.pos.checked_add(1).ok_or(Error::Malformed)?;
@@ -106,7 +106,7 @@ impl Bits<'_> {
     }
 
     #[never_panics]
-    fn bits(&mut self, n: u8) -> Result<u32, Error> {
+    pub(crate) fn bits(&mut self, n: u8) -> Result<u32, Error> {
         if n > 32 {
             return Err(Error::Malformed);
         }
@@ -120,7 +120,7 @@ impl Bits<'_> {
     /// Unsigned Exp-Golomb. Callers skipping signed syntax consume the
     /// same codeword, with no need to map its value to a signed number.
     #[never_panics]
-    fn ue(&mut self) -> Result<u32, Error> {
+    pub(crate) fn ue(&mut self) -> Result<u32, Error> {
         let mut n = 0u8;
         while !self.bit()? {
             if n >= 31 {
@@ -329,7 +329,7 @@ impl Bits<'_> {
     }
 
     #[never_panics]
-    fn trailing(&mut self) -> Result<(), Error> {
+    pub(crate) fn trailing(&mut self) -> Result<(), Error> {
         if !self.bit()? {
             return Err(Error::Malformed);
         }
