@@ -93,7 +93,10 @@ Finally, the script verifies and links [rattleav](../copy/main.rt).
 The [copy tests](../tests/stream_copy.py) cover unsupported options and tracks,
 existing destinations, concurrent publication, forced write failure and
 interruption during a copy. See [stream copy](copy.md) for the Linux file
-operations and their limits.
+operations and their limits. The [FLAC tests](../tests/test_flac.py)
+use the same executable to write WAV files and check rejection of unsupported
+or incomplete input. With fixtures enabled, FFmpeg supplies an independent
+decoder and additional encoded cases.
 
 ## Using the box walker
 

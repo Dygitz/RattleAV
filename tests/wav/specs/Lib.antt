@@ -19,8 +19,8 @@ header channels rate byte_rate n =
     ((((prefix channels rate n ++ little_endian 4 byte_rate) ++ little_endian 2 (2 * channels))
      ++ little_endian 2 16) ++ [ 100, 97, 116, 97 ]) ++ little_endian 4 n
 
-abbrev pub encode : ℕ → ℕ → Bytes → Bytes
-encode channels rate samples =
+abbrev pub wav_encode : ℕ → ℕ → Bytes → Bytes
+wav_encode channels rate samples =
     header channels rate (rate * (2 * channels)) (length samples) ++ samples
 
 abbrev pub field : Bytes → ℕ → ℕ → ℕ
@@ -50,9 +50,9 @@ decode file =
 
 pub roundtrip : (channels rate : ℕ) (samples : Bytes) →
     channels ≤ 2 → rate < 2 ^ 32 → length samples + 36 < 2 ^ 32 →
-    decode (encode channels rate samples) ≡ (channels, rate, samples)
+    decode (wav_encode channels rate samples) ≡ (channels, rate, samples)
 roundtrip channels rate samples c r s =
-    let file = encode channels rate samples in
+    let file = wav_encode channels rate samples in
     let len : length file ≡ 44 + length samples =
           length-append (header channels rate (rate * (2 * channels)) (length samples)) samples in
     let count : chunk_size file 36 ≡ length samples = word (length samples) (omega s) in
@@ -67,7 +67,7 @@ roundtrip channels rate samples c r s =
 -- A 16-byte fmt body ends on a word boundary, immediately before data.
 pub metadata : (channels rate : ℕ) (samples : Bytes) →
     channels ≤ 2 → rate * (2 * channels) < 2 ^ 32 → length samples + 36 < 2 ^ 32 →
-    let file = encode channels rate samples in
+    let file = wav_encode channels rate samples in
     let fmt = body file 12 in
     (field file 4 4 ≡ 36 + length samples) × (length file ≡ 44 + length samples) ×
     (field file 12 4 ≡ 544501094) × (chunk_size file 12 ≡ 16) × (next file 12 ≡ 36) ×
