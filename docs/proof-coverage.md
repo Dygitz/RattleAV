@@ -201,6 +201,12 @@ replacement, frame-number wrap and independent decodes from every IDR.
 Mode optimality and agreement of the complete bitstreams with both
 decoders remain test claims.
 
+The [rate controller](rate.md) verifies fractional-byte accounting
+and conservation of credit across packet and filler costs. The
+[rate tests](../tests/timed/pacing.py) recompute absolute budgets,
+check rolling windows and compare both decoders. The interval argument
+uses the per-step identities. Full HRD conformance remains open.
+
 ## Contract map
 
 Read each `ensures` in the linked source with its function signature.

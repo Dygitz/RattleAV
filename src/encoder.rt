@@ -74,16 +74,16 @@ impl Bits {
 pub(crate) fn headers(out: &mut Vec<u8>, cols: u8, rows: u8)
     requires { (0 < cols) × (0 < rows) }
 {
-    headers_qp(out, cols, rows, 48);
+    headers_qp(out, cols, rows, 48, false);
 }
 
 #[never_panics]
-pub(crate) fn headers_qp(out: &mut Vec<u8>, cols: u8, rows: u8, qp: u8)
+pub(crate) fn headers_qp(out: &mut Vec<u8>, cols: u8, rows: u8, qp: u8, controlled: bool)
     requires { (0 < cols) × (0 < rows) × (qp ≤ 51) }
 {
     let mut s = Bits::new();
     s.bits(0x42c0, 16); // Constrained Baseline
-    s.bits(10, 8);
+    s.bits(if controlled { 20 } else { 10 }, 8);
     s.ue(0); s.ue(0); s.ue(2); s.ue(1);
     s.bit(false);
     s.ue(cols - 1); s.ue(rows - 1);
@@ -92,9 +92,19 @@ pub(crate) fn headers_qp(out: &mut Vec<u8>, cols: u8, rows: u8, qp: u8)
     let mut p = Bits::new();
     p.ue(0); p.ue(0); p.bits(0, 2);
     p.ue(0); p.ue(0); p.ue(0); p.bits(0, 3);
-    p.ue(if qp > 26 { 2 * (qp - 26) - 1 } else { 2 * (26 - qp) });
+    p.ue(if controlled { 0 } else { qp_code(qp) });
     p.ue(0); p.ue(0); p.bits(4, 3);
     p.nal(out, 0x68);
+}
+
+// Controlled streams use one stable PPS at QP 26 and signal the signed
+// difference in each slice. The fixed-QP path keeps its original PPS.
+#[total]
+pub(crate) fn qp_code(qp: u8) -> u8
+    requires { qp ≤ 51 }
+    ensures { result ≤ 52 }
+{
+    if qp > 26 { 2 * (qp - 26) - 1 } else { 2 * (26 - qp) }
 }
 
 // At QP 48 a single DC coefficient of either sign changes every prediction

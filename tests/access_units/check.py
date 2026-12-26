@@ -111,6 +111,13 @@ def synthetic(exe, path):
         reject(movie(IDR, config=CONFIG[:n]))
     for n in range(1, len(IDR)):
         reject(movie(IDR[:n]))
+    filler = prefix(b"\x0c\xff\x80")
+    for valid in (filler, prefix(b"\x0c\x80")):
+        path.write_bytes(movie(IDR + valid))
+        assert len(inspect(exe, path)[0]["nal"]) == 2
+    for bad in (filler + IDR, IDR + filler + filler, IDR + prefix(b"\x0c\x00\x80"),
+                IDR + prefix(b"\x0c\xff"), IDR + prefix(b"\x2c\x80")):
+        reject(movie(bad))
     for bad in (bytes(4), prefix(b"\x65"), b"\xff" * 4 + b"abc", IDR + b"\x01",
                 prefix(vcl() + b"\0\0\3"), prefix(vcl() + b"\0"), prefix(vcl(payload="")),
                 prefix(vcl(start=1)), prefix(vcl(1)), prefix(vcl(kind=1)), prefix(vcl(delta=26)),

@@ -300,6 +300,14 @@ fn parse(data: &[u8], c: Config, packet: packets::Packet, expected: Option<u32>)
                 }
                 slices.push(s);
             }
+            // One trailing filler_data NAL. Do not treat arbitrary
+            // non-VCL bytes or a second access unit as padding.
+            12 if nal.header == 12 && !slices.is_empty() && at == data.len() => {
+                if rbsp.is_empty() || rbsp[rbsp.len()-1] != 128 { return Err(Syntax::Malformed); }
+                for i in 0..rbsp.len()-1 {
+                    if rbsp[i] != 255 { return Err(Syntax::Malformed); }
+                }
+            }
             6 if nal.header == 6 && slices.is_empty() => sei(&rbsp)?,
             9 if nal.header == 9 && slices.is_empty() && !aud => {
                 if rbsp.len() != 1 || !(rbsp[0] == 0x30 || (packet.sync && rbsp[0] == 0x10)) {
