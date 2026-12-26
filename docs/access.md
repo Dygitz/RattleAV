@@ -59,6 +59,8 @@ units remain valid. The caller can drop each unit before requesting another.
   are checked and content is ignored. The delimiter can signal I or I/P.
   The first slice starts at macroblock zero. Further starts must increase
   within the picture and share its frame number and IDR identity.
+  A single trailing [filler NAL](rate.md) may follow the last slice.
+  Its header must be 12. Only 0xFF bytes followed by 0x80 are allowed.
 
 ## Bounds and evidence
 

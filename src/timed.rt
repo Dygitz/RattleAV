@@ -2,7 +2,7 @@
 use crate::avc::Error;
 use crate::encoder::{self, Bits};
 use crate::motion::{choose, Candidate, NONE};
-use crate::residual;
+use crate::{rate, residual};
 
 #[derive(Clone, Copy)]
 pub struct Counts {
@@ -21,6 +21,8 @@ pub struct Packet {
     pub keyframe: bool,
     pub frame_num: u8,
     pub counts: Counts,
+    pub qp: u8,
+    pub filler_bytes: usize,
 }
 
 #[derive(Drop)]
@@ -34,6 +36,7 @@ pub struct Encoder {
     age: u8,
     idr_id: u8,
     reference: Vec<u8>,
+    control: Option<rate::Control>,
 }
 
 #[total]
@@ -224,14 +227,16 @@ fn try_intra(input: &[u8], recon: &[u8], contexts: &residual::Contexts,
 
 #[never_panics]
 fn predicted(input: &[u8], prev: &[u8], w: usize, h: usize, frame_num: u8, qp: u8,
-             count: &mut Counts) -> Result<(Vec<u8>, Vec<u8>), Error> {
+             controlled: bool, count: &mut Counts) -> Result<(Vec<u8>, Vec<u8>), Error> {
     if w == 0 || w > 128 || h == 0 || h > 128 || w % 16 != 0 || h % 16 != 0 ||
-       input.len() != w*h*3/2 || input.len() != prev.len() || frame_num > 15 {
+       input.len() != w*h*3/2 || input.len() != prev.len() || frame_num > 15 || qp > 51 {
         return Err(Error::Malformed);
     }
     let mut b = Bits::new();
     b.ue(0); b.ue(5); b.ue(0); b.bits(frame_num as u16, 4);
-    b.bits(0, 3); b.ue(0); b.ue(1); // one reference, default marking and QP, no deblocking
+    b.bits(0, 3); // one reference, default marking
+    b.ue(if controlled { encoder::qp_code(qp) } else { 0 });
+    b.ue(1); // no deblocking
     let mut recon = input.to_vec();
     let (y, chroma) = input.split_at(w*h);
     let (cb, cr) = chroma.split_at(w*h/4);
@@ -245,7 +250,9 @@ fn predicted(input: &[u8], prev: &[u8], w: usize, h: usize, frame_num: u8, qp: u
             let intra = Candidate { available: true, ..NONE };
             // Match the distortion-plus-rate cost across all modes. A tie
             // with PCM keeps the predicted block (including Intra16).
-            let limit = score.min(pcm_cost + 1);
+            // Never replace a coarse residual with a large literal block
+            // while trying to reduce the number of bits.
+            let limit = if controlled { score } else { score.min(pcm_cost + 1) };
             if let Some((next, trial, local)) =
                 try_intra(input, &recon, &contexts, w, h, col, row, qp, limit)?
             {
@@ -259,7 +266,7 @@ fn predicted(input: &[u8], prev: &[u8], w: usize, h: usize, frame_num: u8, qp: u
                 count.intra = count.intra.checked_add(1).ok_or(Error::Malformed)?;
                 continue;
             }
-            if score > pcm_cost {
+            if !controlled && score > pcm_cost {
                 chosen = Choice { mv: intra, skip: false, dx: 0, dy: 0 };
                 residual::mark_pcm(&mut contexts, w, col, row)?;
             } else {
@@ -300,7 +307,52 @@ impl Encoder {
             return Err(Error::Unsupported);
         }
         Ok(Encoder { width, height, qp, gop, timescale, next: 0, age: 0, idr_id: 0,
-                     reference: Vec::new() })
+                     reference: Vec::new(), control: None })
+    }
+
+    /// Reservoir-paced Annex B. The clock must represent 10–60 fps.
+    #[never_panics]
+    pub fn with_rate(width: usize, height: usize, gop: u8, timescale: u32, bps: u32)
+        -> Result<Encoder, Error> {
+        if timescale < 10 { return Err(Error::Unsupported); }
+        let mut state = Encoder::new(width, height, 18, gop, timescale)?;
+        state.control = Some(rate::new(bps)?);
+        Ok(state)
+    }
+
+    /// A trial borrows the current reference. Failed trials cannot
+    /// advance the clock, GOP or reconstruction.
+    #[never_panics]
+    fn trial(&self, input: &[u8], key: bool, num: u8, qp: u8, controlled: bool)
+        -> Result<(Vec<u8>, Vec<u8>, Counts), Error> {
+        let (w, h) = (self.width, self.height);
+        let mut counts = Counts { skip: 0, inter: 0, intra: 0, pcm: 0 };
+        let (bytes, pixels) = if key {
+            residual::encode_idr(input, w, h, qp, self.idr_id, controlled)?
+        } else {
+            predicted(input, &self.reference, w, h, num, qp, controlled, &mut counts)?
+        };
+        Ok((bytes, pixels, counts))
+    }
+
+    // Try at most seven QPs. Keep the first feasible trial as a backup
+    // in case the soft goal proves unreachable or sizes are nonmonotonic.
+    #[never_panics]
+    fn fit(&self, input: &[u8], key: bool, num: u8, budget: rate::Budget)
+        -> Result<(Vec<u8>, Vec<u8>, Counts, u8), Error> {
+        if self.width > 128 || self.height > 128 { return Err(Error::Malformed); }
+        let max_bytes = (self.width/16) * (self.height/16) * 192;
+        let ceiling = budget.available.min(max_bytes);
+        let mut backup = None;
+        for qp in [12u8, 18, 24, 30, 36, 42, 48] {
+            if !key && qp.saturating_add(6) < self.qp { continue; }
+            let (bytes, pixels, counts) = self.trial(input, key, num, qp, true)?;
+            if bytes.len() <= ceiling {
+                if bytes.len() <= budget.goal { return Ok((bytes, pixels, counts, qp)); }
+                if backup.is_none() { backup = Some((bytes, pixels, counts, qp)); }
+            }
+        }
+        backup.ok_or(Error::Unsupported)
     }
 
     /// Borrow the last reconstructed picture until the next push.
@@ -317,11 +369,17 @@ impl Encoder {
         if w > 128 || h > 128 || input.len() != w*h*3/2 { return Err(Error::Malformed); }
         let keyframe = self.age == 0 || self.age >= self.gop || force;
         let frame_num = if keyframe { 0 } else { self.age % 16 };
-        let mut counts = Counts { skip: 0, inter: 0, intra: 0, pcm: 0 };
-        let (bytes, reconstructed) = if keyframe {
-            residual::idr(input, w, h, self.qp, self.idr_id)?
-        } else {
-            predicted(input, &self.reference, w, h, frame_num, self.qp, &mut counts)?
+        let (bytes, reconstructed, counts, qp, control, filler_bytes) = match self.control {
+            None => {
+                let (data, pixels, modes) = self.trial(input, keyframe, frame_num, self.qp, false)?;
+                (data, pixels, modes, self.qp, None, 0)
+            }
+            Some(c) => {
+                let budget = rate::allocate(c, duration, self.timescale, keyframe)?;
+                let (mut data, pixels, modes, q) = self.fit(input, keyframe, frame_num, budget)?;
+                let (updated, fill) = rate::finish(c, budget, &mut data)?;
+                (data, pixels, modes, q, Some(updated), fill)
+            }
         };
         if reconstructed.len() != input.len() || bytes.is_empty() || bytes.len() > 65536 {
             return Err(Error::Unsupported);
@@ -332,8 +390,10 @@ impl Encoder {
         } else {
             self.age = self.age.checked_add(1).ok_or(Error::Malformed)?;
         }
+        self.control = control;
+        self.qp = qp;
         self.reference = reconstructed;
         self.next = next;
-        Ok(Packet { bytes, timescale: self.timescale, pts, duration, keyframe, frame_num, counts })
+        Ok(Packet { bytes, timescale: self.timescale, pts, duration, keyframe, frame_num, counts, qp, filler_bytes })
     }
 }

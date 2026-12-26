@@ -63,17 +63,21 @@ def verify(exe, path, encoded, ffmpeg):
     samples = []
     config = None
     for i, packet in enumerate(packets):
+        units = packet.split(START)
+        filler = b""
+        if units[-1].startswith(b"\x0c"):
+            filler = prefix(units.pop())
         if packet.startswith(START+b"\x67"):
-            _, sps, pps, nal = packet.split(START)
+            _, sps, pps, nal = units
             assert nal[0] == 0x65
             cfg = record(sps, pps=(pps,))
             assert not config or cfg == config
             config = cfg
             sync.append(i)
         else:
-            _, nal = packet.split(START)
+            _, nal = units
             assert nal[0] == 0x41
-        samples.append(prefix(nal))
+        samples.append(prefix(nal) + filler)
     assert sync[0] == 0
     for start in sync:
         # The packet clock is tested above. This wrapper supplies only the
@@ -189,6 +193,8 @@ def run(exe, root, ffmpeg):
                    for i, c in enumerate(encoded[2]))
         starts += verify(exe, wrapped, encoded, ffmpeg)
         total += length
+    from pacing import check_rate
+    check_rate(exe, root, verify, ffmpeg)
     print(f"Compared {total} timed pictures from {starts} IDR starts with RattleAV"
           f"{' and FFmpeg' if ffmpeg else ''}.")
 

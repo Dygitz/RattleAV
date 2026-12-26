@@ -19,8 +19,9 @@ or [WebM](docs/webm.md) metadata, [select and copy MP4 tracks](docs/copy.md),
 The [intra decoder](docs/intra.md) and [encoder](docs/encoder.md) handle
 individual pictures. The [timed encoder](docs/timed.md) builds on
 [quantized IDRs](docs/residual.md) to encode frames up to 128 × 128 as
-Annex B sequences with P pictures and separate timestamps. Rate control remains
-open in [#83](https://github.com/Dygitz/RattleAV/issues/83).
+Annex B sequences with P pictures and separate timestamps. The
+[rate controller](docs/rate.md) supports bounded output with published
+quality, speed and memory measurements.
 The [raw video command](docs/filters.md) can crop,
 resize and convert decoded frames to RGB24 with explicit color metadata.
 The [color library](docs/color.md) also supports the reverse conversion.

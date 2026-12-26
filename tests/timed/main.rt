@@ -18,6 +18,7 @@ mod layout;
 mod intra;
 mod putvlc;
 mod residual;
+mod rate;
 mod timed;
 
 use std::io::{self, Write};
@@ -44,6 +45,18 @@ fn invalid() {
     ] {
         assert!(Encoder::new(w, h, qp, gop, scale).is_err());
     }
+    for bps in [0, 63999, 1500001, u32::MAX] {
+        assert!(Encoder::with_rate(16, 16, 5, 600, bps).is_err());
+    }
+    assert!(Encoder::with_rate(16, 16, 5, 9, 64000).is_err());
+    let mut paced = Encoder::with_rate(16, 16, 5, 600, 64000).unwrap();
+    let flat = [128u8; 384];
+    assert!(paced.push(&flat, 0, 9, false).is_err());
+    assert!(paced.push(&flat, 0, 61, false).is_err());
+    assert!(paced.push(&flat, 0, 10, false).unwrap().keyframe);
+    assert!(paced.push(&flat, 10, 61, true).is_err());
+    assert!(!paced.push(&flat, 10, 60, false).unwrap().keyframe);
+
     let mut e = Encoder::new(16, 16, 48, 3, 90000).unwrap();
     let input = [128u8; 384];
     assert!(e.push(&input, 1, 1, false).is_err());
@@ -70,12 +83,39 @@ fn main() {
         decode(args.next().unwrap().as_str());
         return;
     }
+    if path == "--retry" {
+        let noise = std::fs::read(args.next().unwrap()).unwrap();
+        assert!(noise.len() == 24576);
+        let flat = [128u8; 24576];
+        let mut a = Encoder::with_rate(128, 128, 25, 90000, 64001).unwrap();
+        let mut b = Encoder::with_rate(128, 128, 25, 90000, 64001).unwrap();
+        for i in 0..5 {
+            let pts = 3600*i;
+            if i == 1 {
+                assert!(a.push(&noise, pts, 3600, true).is_err());
+                assert!(a.reconstruction() == b.reconstruction());
+            }
+            let retry = a.push(&flat, pts, 3600, false).unwrap();
+            let control = b.push(&flat, pts, 3600, false).unwrap();
+            assert!(retry.bytes == control.bytes);
+            assert!(retry.frame_num == control.frame_num && retry.pts == control.pts);
+        }
+        return;
+    }
+    let measure = path == "--measure";
+    let paced = path == "--rate" || measure;
+    let path = if paced { args.next().unwrap() } else { path };
     let w = args.next().unwrap().parse::<usize>().unwrap();
     let h = args.next().unwrap().parse::<usize>().unwrap();
-    let qp = args.next().unwrap().parse::<u8>().unwrap();
+    let setting = args.next().unwrap().parse::<u32>().unwrap();
     let gop = args.next().unwrap().parse::<u8>().unwrap();
     let scale = args.next().unwrap().parse::<u32>().unwrap();
-    let mut e = Encoder::new(w, h, qp, gop, scale).unwrap();
+    let mut e = if paced {
+        Encoder::with_rate(w, h, gop, scale, setting).unwrap()
+    } else {
+        assert!(setting <= 255);
+        Encoder::new(w, h, setting as u8, gop, scale).unwrap()
+    };
     assert!(w <= 128 && h <= 128);
     let n = w*h*3/2;
     let data = std::fs::read(path).unwrap();
@@ -87,11 +127,14 @@ fn main() {
         let end = begin.checked_add(n).unwrap();
         assert!(begin <= end && end <= data.len());
         let p = e.push(&data[begin..end], pts, duration, force).unwrap();
-        let count = p.counts;
-        eprintln!("{} {} {} {} {} {} {} {} {} {}", p.bytes.len(), p.timescale, p.pts,
-                  p.duration, p.keyframe as u8, p.frame_num, count.skip, count.inter, count.intra, count.pcm);
+        if !measure {
+            if paced { eprint!("{} {} ", p.qp, p.filler_bytes); }
+            let count = p.counts;
+            eprintln!("{} {} {} {} {} {} {} {} {} {}", p.bytes.len(), p.timescale, p.pts,
+                      p.duration, p.keyframe as u8, p.frame_num, count.skip, count.inter, count.intra, count.pcm);
+        }
         io::stdout().write_all(&p.bytes).unwrap();
-        io::stdout().write_all(e.reconstruction()).unwrap();
+        if !measure { io::stdout().write_all(e.reconstruction()).unwrap(); }
         pts = pts.checked_add(duration as u64).unwrap();
         begin = end;
     }

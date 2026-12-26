@@ -1,0 +1,95 @@
+//! Per-encoder byte reservoir. Credit covers complete Annex B access units.
+use crate::avc::Error;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Control {
+    bps: u32,
+    fraction: u64,
+    credit: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    pub(crate) available: usize,
+    pub(crate) goal: usize,
+    fraction: u64,
+}
+
+#[total]
+pub(crate) fn new(bps: u32) -> Result<Control, Error> {
+    if bps < 64000 || bps > 1500000 { return Err(Error::Unsupported); }
+    Ok(Control { bps, fraction: 0, credit: (bps / 160) as usize })
+}
+
+// Carry fractional bytes even across keyframes. Avoid multiplying an
+// absolute timestamp by a bitrate, which could overflow on a long stream.
+#[total]
+fn accrue(bps: u32, duration: u32, scale: u32, carry: u64) -> Result<(usize, u64), Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (v.0 ≤ 18750) × (v.1 < 8 * scale)
+        × (v.0 * (8 * scale) + v.1 ≡ bps * duration + carry)
+    }
+{
+    let unit = 8 * scale as u64;
+    if bps > 1500000 || carry >= unit || unit == 0 ||
+       60 * (duration as u64) < scale as u64 || 10 * (duration as u64) > scale as u64 {
+        return Err(Error::Unsupported);
+    }
+    let total = bps as u64 * duration as u64 + carry;
+    let bytes = total / unit;
+    let rem = total % unit;
+    if bytes > 18750 || rem >= unit || bytes * unit + rem != total {
+        return Err(Error::Malformed);
+    }
+    Ok((bytes as usize, rem))
+}
+
+// Spend up to half the surplus or replenish at most a quarter of this
+// frame's nominal budget. IDRs may use the entire reservoir.
+#[never_panics]
+pub(crate) fn allocate(c: Control, duration: u32, scale: u32, idr: bool) -> Result<Budget, Error> {
+    let (n, fraction) = accrue(c.bps, duration, scale, c.fraction)?;
+    if c.credit > 18750 || n > 18750 { return Err(Error::Malformed); }
+    let available = c.credit + n;
+    let middle = (c.bps / 160) as usize;
+    let goal = if idr { available }
+        else if c.credit >= middle { n + (c.credit - middle)/2 }
+        else { n - (n/4).min(middle - c.credit) };
+    Ok(Budget { available, goal, fraction })
+}
+
+// An empty filler NAL costs six bytes including its four-byte start code.
+// Round tiny excesses up to six and debit the difference from credit.
+#[total]
+fn settle(available: usize, spent: usize, cap: usize) -> Result<(usize, usize), Error>
+    ensures {
+        (v : _) → result ≡ Ok v →
+        (v.0 ≤ cap) × (0 < v.1 → 6 ≤ v.1)
+        × (spent + v.1 + v.0 ≡ available) × (available ≤ 37500)
+    }
+{
+    if available > 37500 || spent > available || cap < 6 { return Err(Error::Unsupported); }
+    let left = available - spent;
+    if left <= cap { return Ok((left, 0)); }
+    let filler = (left - cap).max(6);
+    if filler > left { return Err(Error::Malformed); }
+    Ok((left - filler, filler))
+}
+
+// Prepare the next state on a copy. Commit only after the packet passes
+// all checks, alongside the new reference and timestamps.
+#[never_panics]
+pub(crate) fn finish(c: Control, budget: Budget, bytes: &mut Vec<u8>)
+    -> Result<(Control, usize), Error> {
+    let (credit, filler) = settle(budget.available, bytes.len(), (c.bps/80) as usize)?;
+    if filler >= 6 {
+        bytes.extend_from_slice(&[0, 0, 0, 1, 12]);
+        for _ in 6..filler { bytes.push(255); }
+        bytes.push(128);
+    }
+    if bytes.len() > 37500 || credit > 18750 || bytes.len() + credit != budget.available {
+        return Err(Error::Malformed);
+    }
+    Ok((Control { bps: c.bps, fraction: budget.fraction, credit }, filler))
+}

@@ -1,5 +1,8 @@
 # Encode a timed H.264 sequence
 
+This page describes fixed-QP operation. For a target in bits per second,
+use the [bitrate controller](rate.md) with the same packet interface.
+
 The [sequence encoder](../src/timed.rt) accepts one tightly packed YUV420
 picture per call, in Y, Cb, Cr order. Use progressive 8-bit input with
 dimensions divisible by 16 from 16 through 128 on each axis. Choose a
@@ -68,7 +71,7 @@ the coefficient context. Motion blocks contribute zero.
 The per-packet `counts` report skip, explicit motion, quantized intra and
 PCM counts on P pictures, and zeros on IDRs. Abrupt changes on highly
 textured input can still require many literal blocks.
-This experimental subset does not enforce rate, buffer or level limits.
+Fixed-QP operation does not enforce rate, buffer or level limits.
 
 The [decoder's vector selector](../src/motion.rt) supplies both the skip
 vector and the predictor for explicit differences. Left, top and top-right
